@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Personal calibration config (use config.example.json as template)
+config.json
+
+# Compiled C++ OpenXR API Layer artifacts
+openxr_layer/*.dll
+openxr_layer/*.obj
+openxr_layer/*.lib
+openxr_layer/*.exp
+openxr_layer/*.pdb
+
+# Captures / logs / IDE
+*.bin
+*.log
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
