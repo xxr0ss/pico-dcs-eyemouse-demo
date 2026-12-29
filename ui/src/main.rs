@@ -3,6 +3,7 @@
 mod app_view;
 mod cockpit_snap;
 mod config;
+mod dcs_scanner;
 mod engine;
 mod gaze_filter;
 mod input_bind;
@@ -29,7 +30,16 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            Theme::change(ThemeMode::Dark, None, cx);
+            let initial_theme = if shared
+                .lock()
+                .map(|g| g.config.theme.eq_ignore_ascii_case("light"))
+                .unwrap_or(false)
+            {
+                ThemeMode::Light
+            } else {
+                ThemeMode::Dark
+            };
+            Theme::change(initial_theme, None, cx);
 
             let bounds = Bounds::centered(None, size(px(700.0), px(760.0)), cx);
             let options = WindowOptions {

@@ -100,6 +100,7 @@ pub struct AppConfig {
     pub cockpit_snap_enter_deg: f32,
     pub cockpit_snap_exit_deg: f32,
     pub cockpit_catalog_dir: String,
+    pub dcs_install_dir: String,
 
     // Stage 5: Ergonomics, separate keyboard/mouse & HOTAS bindings, mouse coexistence
     pub toggle_key_binding: HotkeyBinding,
@@ -127,6 +128,7 @@ pub struct AppConfig {
     pub menu_scale_up: f32,
     pub menu_scale_down: f32,
     pub menu_calib_notice_acknowledged: bool,
+    pub theme: String,
 }
 
 impl Default for AppConfig {
@@ -167,6 +169,7 @@ impl Default for AppConfig {
             cockpit_snap_enter_deg: 2.2,
             cockpit_snap_exit_deg: 3.2,
             cockpit_catalog_dir: String::new(),
+            dcs_install_dir: String::new(),
 
             toggle_key_binding: HotkeyBinding::default_toggle_key(),
             toggle_joy_binding: HotkeyBinding::None,
@@ -192,6 +195,7 @@ impl Default for AppConfig {
             menu_scale_up: 0.82,
             menu_scale_down: 0.82,
             menu_calib_notice_acknowledged: false,
+            theme: "dark".to_string(),
         }
     }
 }

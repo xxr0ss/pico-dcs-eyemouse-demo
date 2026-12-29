@@ -29,6 +29,7 @@
   "cockpit_snap_enter_deg": 2.2,
   "cockpit_snap_exit_deg": 3.2,
   "cockpit_catalog_dir": "",
+  "dcs_install_dir": "",
   "freeze_on_mouse_buttons": true,
   "physical_mouse_yield_sec": 2.5,
   "physical_mouse_force_reclaim_sec": 6.0,
@@ -47,5 +48,6 @@
   "menu_scale_right": 0.62,
   "menu_scale_up": 0.82,
   "menu_scale_down": 0.82,
-  "menu_calib_notice_acknowledged": false
+  "menu_calib_notice_acknowledged": false,
+  "theme": "dark"
 }

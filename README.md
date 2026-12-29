@@ -56,7 +56,9 @@ powershell -ExecutionPolicy Bypass -File dcs_hook\install_hook.ps1
 powershell -ExecutionPolicy Bypass -File dcs_hook\uninstall_hook.ps1
 ```
 
-将 `dcs-cockpit-controls/1` 格式的机型开关 JSON 放入 `./cockpits/` 目录即可自动加载（同时兼容扫描 `%LOCALAPPDATA%\DcsEyes\cockpits-defaults`）。
+将 `dcs-cockpit-controls/1` 格式的机型开关 JSON 放入 `./cockpits/` 目录即可自动加载；更推荐使用桌面 UI **「3D 座舱吸附」→「扫描本机机模」** 一键自动扫描你的本地 DCS 安装目录（支持官网稳定版、公测版、Steam 版及 `Saved Games` 社区全模拟 Mod，自动跳过非全模拟/不可点击飞机，并生成到 `./cockpits/`；如未自动识别自定义安装路径，可在 `config.json` 中手动指定 `dcs_install_dir`）。
+
+> **兼容性说明**：作者本人仅拥有少数 DCS 飞行模组，因此本机自动扫描功能**不保证对所有官方或第三方模组都 100% 可用**（例如部分特殊目录结构或加密的第三方模组）。即使某架飞机未扫描出吸附数据，核心眼追光标与稳像功能仍可正常使用；如果你在某款全模拟机模上遇到扫描失败或吸附异常，欢迎在 [GitHub Issues](https://github.com/xxr0ss/pico-dcs-gaze/issues) 反馈！
 
 ### 5. 启动与五点校准
 
@@ -102,8 +104,9 @@ powershell -ExecutionPolicy Bypass -File dcs_hook\uninstall_hook.ps1
   * 配合 Lua Hook 自动区分主菜单 / 暂停菜单与座舱（含多人禁导出服防误判）。
   * 在菜单内融合 `LOCAL` 空间头显 **6DoF 旋转 + 平移位置** 做严格透视射线-平面求交（不用 `atan2`），转头与身体平移均能自动补偿视差（默认挂屏距离 `2.0 m` 可调）、放开边缘范围并随 `Num5` 自动回中。
   * 首次菜单校准弹出 VR + 桌面中文确认窗（确认一次后不再重复提示），校准过程中右上角静止 HUD 提示全程避开 5 个十字校准点。
-* **3D 座舱开关磁吸（消除高速飞行 1 帧滞后）**
+* **3D 座舱开关磁吸（消除高速飞行 1 帧滞后 & 本机机模扫描）**
   * 独立单文件 DCS GameGUI Lua Hook（`127.0.0.1:29778`，一键安装/卸载、零侵入现有脚本）缓存上一帧机位姿态并与当前帧相机对齐，消除高速飞行约 2 m 的 1 帧位置滞后。
+  * 内置纯 Rust 本机 DCS 机模提取器（[ui/src/dcs_scanner.rs](ui/src/dcs_scanner.rs)）：自动定位官网稳定版 / OpenBeta / Steam 版（解析 `libraryfolders.vdf` 与 `appmanifest_223750.acf`）及 `Saved Games` 社区 Mod，解析 `Views.lua`、`clickabledata.lua` 与座舱 `.EDM` v10 挂点坐标生成 `./cockpits/*.json`（仅处理全模拟可点击机模；因作者仅拥有少量模组，其他机型不保证全部可用，欢迎提 Issue 反馈）。
   * 带角度迟滞自动吸附座舱 3D 开关，按住鼠标键或眨眼时保持吸附锁定不回弹，直接复用五点直校映射。
 * **四级座舱稳像 & 物理鼠标智能让权**
   * **眨眼前 45 ms 回溯冻结** → **One-Euro 自适应低通滤波** → **凝视磁吸死区迟滞** → **物理鼠标让权与扫视接管**（挪动/点击物理鼠标立刻让权不拔河，停手后视线转向新面板再自然接管）。
@@ -190,6 +193,7 @@ pico-dcs-gaze/
 │       ├── menu_plane.rs                        # 主菜单 LOCAL 空间 6DoF 3D 平面透视射线求交（防回弹 + 平移补偿）
 │       ├── input_bind.rs                        # 键鼠与 DirectInput8 128 键外设独立录制（含常按拨片基线屏蔽）
 │       ├── cockpit_snap.rs                      # 3D 座舱开关投影与角度迟滞吸附
+│       ├── dcs_scanner.rs                       # 本机 DCS 全模拟机模扫描器（Steam/官网/OpenBeta + EDM v10/Lua 提取）
 │       ├── gaze_filter.rs                       # 四级稳像管线与座舱/菜单双五点直校求解器
 │       ├── config.rs                            # 与 Python 共用的 config.json 读写与快捷键/菜单配置
 │       └── win32.rs                             # Win32 单实例互斥锁、高 DPI 光标注入、热键与 Hook 安装/卸载

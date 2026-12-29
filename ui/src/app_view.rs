@@ -160,15 +160,19 @@ impl PicoDcsGazeApp {
                                 } else {
                                     "切换为深色主题"
                                 })
-                                .on_click(|_, _, cx| {
-                                    let next = if cx.theme().mode.is_dark() {
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    let to_light = cx.theme().mode.is_dark();
+                                    let next = if to_light {
                                         ThemeMode::Light
                                     } else {
                                         ThemeMode::Dark
                                     };
                                     Theme::change(next, None, cx);
+                                    view.update_cfg(|c| {
+                                        c.theme = if to_light { "light" } else { "dark" }.to_string();
+                                    });
                                     cx.refresh_windows();
-                                }),
+                                })),
                         ),
                 ),
         )
@@ -658,8 +662,10 @@ impl PicoDcsGazeApp {
         let enter_deg = self.config.cockpit_snap_enter_deg;
         let exit_deg = self.config.cockpit_snap_exit_deg;
         let hook_ok = self.snapshot.hook_installed;
+        let scanning = self.snapshot.scanning_dcs;
+        let scan_status = self.snapshot.scan_status.clone();
         let aircraft_list = if self.snapshot.loaded_aircraft.is_empty() {
-            "未找到机型 JSON（放入 ./cockpits/ 或保留 DcsEyes 默认目录）".to_string()
+            "尚未载入机型 JSON（点击右上角「扫描本机机模」自动提取）".to_string()
         } else {
             self.snapshot.loaded_aircraft.join("  ·  ")
         };
@@ -835,10 +841,19 @@ impl PicoDcsGazeApp {
                                             })),
                                     )
                                     .child(
+                                        Button::new("btn-scan-dcs")
+                                            .primary()
+                                            .xsmall()
+                                            .label(if scanning { "扫描中..." } else { "扫描本机机模" })
+                                            .on_click(cx.listener(|view, _, _, _| {
+                                                view.send_cmd(EngineCommand::ScanDcsModules);
+                                            })),
+                                    )
+                                    .child(
                                         Button::new("btn-reload-cat")
                                             .ghost()
                                             .xsmall()
-                                            .label("刷新机型")
+                                            .label("刷新")
                                             .on_click(cx.listener(|view, _, _, _| {
                                                 view.send_cmd(EngineCommand::ReloadCatalog);
                                             })),
@@ -868,6 +883,20 @@ impl PicoDcsGazeApp {
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(format!("已载入机型：{aircraft_list}")),
+                            )
+                            .when(!scan_status.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0x38bdf8))
+                                        .child(scan_status),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("自动定位官网稳定版 / 公测版 / Steam 版与 Saved Games 社区 Mod，仅提取全模拟可点击机模（作者仅拥有少数模组，其他机型不保证全部可用，遇异常欢迎提 Issue）。"),
                             ),
                     ),
             )

@@ -1,5 +1,6 @@
 use crate::cockpit_snap::{CockpitCatalog, CockpitSnapper, SnapResult, default_catalog_dirs};
 use crate::config::{AppConfig, HotkeyBinding};
+use crate::dcs_scanner::scan_and_export_dcs_cockpits;
 use crate::gaze_filter::{CalibStepOutcome, EyeSample, FivePointCalibrator, GazeStabilizer};
 use crate::input_bind::{
     BindAction, BindingController, DirectInputManager, RecordOutcome, RecordSlot, RecordTarget,
@@ -44,6 +45,8 @@ pub struct TelemetrySnapshot {
     pub snap_paired: bool,
     pub loaded_aircraft: Vec<String>,
     pub hook_installed: bool,
+    pub scanning_dcs: bool,
+    pub scan_status: String,
     pub calibrating: bool,
     pub calib_awaiting_confirm: bool,
     pub calib_label: String,
@@ -73,6 +76,8 @@ impl Default for TelemetrySnapshot {
             snap_paired: false,
             loaded_aircraft: Vec::new(),
             hook_installed: false,
+            scanning_dcs: false,
+            scan_status: String::new(),
             calibrating: false,
             calib_awaiting_confirm: false,
             calib_label: String::new(),
@@ -95,6 +100,8 @@ pub enum EngineCommand {
     SetDesktopTest(bool),
     UpdateConfig(AppConfig),
     ReloadCatalog,
+    ScanDcsModules,
+    ScanDcsFinished(String),
     RefreshHookStatus,
     StartRecord(RecordSlot),
     CancelRecord,
@@ -493,6 +500,34 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
                                 snapper.catalog.loaded_aircraft.len()
                             ),
                         );
+                    }
+                    EngineCommand::ScanDcsModules => {
+                        if !g.snapshot.scanning_dcs {
+                            g.snapshot.scanning_dcs = true;
+                            g.snapshot.scan_status = "正在扫描本机 DCS 安装目录与座舱 EDM...".to_string();
+                            push_log(&mut logs, "开始扫描本机 DCS 全模拟机模...");
+                            let custom_dir = cfg.dcs_install_dir.clone();
+                            let out_dir = project_root.join("cockpits");
+                            let shared_bg = shared.clone();
+                            std::thread::Builder::new()
+                                .name("pico-dcs-scanner".to_string())
+                                .spawn(move || {
+                                    let report = scan_and_export_dcs_cockpits(&custom_dir, &out_dir);
+                                    let summary = report.summary_zh();
+                                    if let Ok(mut guard) = shared_bg.lock() {
+                                        guard.send(EngineCommand::ScanDcsFinished(summary));
+                                    }
+                                })
+                                .ok();
+                        }
+                    }
+                    EngineCommand::ScanDcsFinished(summary) => {
+                        let dirs = default_catalog_dirs(&project_root, &cfg.cockpit_catalog_dir);
+                        snapper.catalog = CockpitCatalog::load(&dirs);
+                        g.snapshot.loaded_aircraft = snapper.catalog.loaded_aircraft.clone();
+                        g.snapshot.scanning_dcs = false;
+                        g.snapshot.scan_status = summary.clone();
+                        push_log(&mut logs, summary);
                     }
                     EngineCommand::RefreshHookStatus => {
                         hook_installed_cached = is_dcs_hook_installed();

@@ -349,17 +349,10 @@ impl HotkeyTracker {
 }
 
 pub fn dcs_hooks_paths() -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        let sg = PathBuf::from(profile).join("Saved Games");
-        for name in ["DCS", "DCS.openbeta"] {
-            let dir = sg.join(name);
-            if dir.is_dir() {
-                out.push(dir.join("Scripts").join("Hooks").join("pico-dcs-gaze-cockpit.lua"));
-            }
-        }
-    }
-    out
+    crate::dcs_scanner::discover_saved_games_dcs_dirs()
+        .into_iter()
+        .map(|d| d.join("Scripts").join("Hooks").join("pico-dcs-gaze-cockpit.lua"))
+        .collect()
 }
 
 pub fn is_dcs_hook_installed() -> bool {
