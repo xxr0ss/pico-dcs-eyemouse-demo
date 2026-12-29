@@ -1,0 +1,879 @@
+use crate::cockpit_snap::{CockpitCatalog, CockpitSnapper, SnapResult, default_catalog_dirs};
+use crate::config::{AppConfig, HotkeyBinding};
+use crate::gaze_filter::{CalibStepOutcome, EyeSample, FivePointCalibrator, GazeStabilizer};
+use crate::input_bind::{BindingController, DirectInputManager, RecordOutcome, RecordTarget};
+use crate::win32::{
+    HotkeyEvent, HotkeyTracker, beep_async, get_cursor_pos, get_dcs_foreground_rect,
+    get_primary_monitor_rect, is_dcs_hook_installed, is_mouse_button_held, move_cursor,
+};
+use std::collections::VecDeque;
+use std::net::UdpSocket;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const LAYER_MAGIC: &[u8; 4] = b"PXEY";
+const LAYER_PACKET_SIZE: usize = 76;
+const FLAG_VALID: u32 = 0x1;
+const FLAG_FB_SOCIAL: u32 = 0x2;
+const FLAG_QUAD_VIEWS: u32 = 0x4;
+
+#[derive(Debug, Clone)]
+pub struct TelemetrySnapshot {
+    pub status: String,
+    pub paused: bool,
+    pub desktop_test: bool,
+    pub hz: f32,
+    pub source_tag: String,
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub target_label: String,
+    pub target_size: (i32, i32),
+    pub aircraft: String,
+    pub snap_state: String,
+    pub snap_control_hint: String,
+    pub snap_angle_deg: f32,
+    pub snap_candidates: usize,
+    pub snap_paired: bool,
+    pub loaded_aircraft: Vec<String>,
+    pub hook_installed: bool,
+    pub calibrating: bool,
+    pub calib_label: String,
+    pub recording_target: Option<RecordTarget>,
+    pub recording_hint: String,
+    pub joystick_names: Vec<String>,
+    pub logs: Vec<String>,
+}
+
+impl Default for TelemetrySnapshot {
+    fn default() -> Self {
+        Self {
+            status: "WAIT".to_string(),
+            paused: false,
+            desktop_test: false,
+            hz: 0.0,
+            source_tag: "WAIT".to_string(),
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            target_label: "等待 DCS 窗口".to_string(),
+            target_size: (0, 0),
+            aircraft: String::new(),
+            snap_state: "IDLE".to_string(),
+            snap_control_hint: String::new(),
+            snap_angle_deg: 0.0,
+            snap_candidates: 0,
+            snap_paired: false,
+            loaded_aircraft: Vec::new(),
+            hook_installed: false,
+            calibrating: false,
+            calib_label: String::new(),
+            recording_target: None,
+            recording_hint: String::new(),
+            joystick_names: Vec::new(),
+            logs: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum EngineCommand {
+    TogglePause,
+    StartCalibrate,
+    CancelCalibrate,
+    QuickRecenter,
+    ResetCalibration,
+    SetDesktopTest(bool),
+    UpdateConfig(AppConfig),
+    ReloadCatalog,
+    RefreshHookStatus,
+    StartRecord(RecordTarget),
+    CancelRecord,
+    ClearKeyBinding,
+    ClearJoyBinding,
+    RefreshJoysticks,
+    PushLog(String),
+}
+
+pub struct EngineShared {
+    pub config: AppConfig,
+    pub config_path: PathBuf,
+    pub project_root: PathBuf,
+    pub snapshot: TelemetrySnapshot,
+    commands: VecDeque<EngineCommand>,
+}
+
+impl EngineShared {
+    pub fn send(&mut self, cmd: EngineCommand) {
+        self.commands.push_back(cmd);
+    }
+}
+
+pub type SharedState = Arc<Mutex<EngineShared>>;
+
+fn read_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+fn read_f32(b: &[u8], off: usize) -> f32 {
+    f32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+fn decode_layer_packet(
+    data: &[u8],
+    last_valid_xy: (f32, f32),
+    now_s: f64,
+) -> Option<(EyeSample, &'static str)> {
+    if data.len() < LAYER_PACKET_SIZE || &data[0..4] != LAYER_MAGIC {
+        return None;
+    }
+    let ver = read_u32(data, 4);
+    if ver != 1 {
+        return None;
+    }
+    let flags = read_u32(data, 8);
+    let gaze_tx = read_f32(data, 24);
+    let gaze_ty = read_f32(data, 28);
+    let yaw_deg = read_f32(data, 32);
+    let pitch_deg = read_f32(data, 36);
+    let fov_l = read_f32(data, 44);
+    let fov_r = read_f32(data, 48);
+    let fov_u = read_f32(data, 52);
+    let fov_d = read_f32(data, 56);
+
+    let tan_l = if fov_l.abs() > 0.05 { fov_l.tan() } else { -(52.5f32.to_radians().tan()) };
+    let tan_r = if fov_r.abs() > 0.05 { fov_r.tan() } else { 52.5f32.to_radians().tan() };
+    let tan_u = if fov_u.abs() > 0.05 { fov_u.tan() } else { 43.11f32.to_radians().tan() };
+    let tan_d = if fov_d.abs() > 0.05 { fov_d.tan() } else { -(43.11f32.to_radians().tan()) };
+
+    let half_tan_x = (0.5 * (tan_r - tan_l)).max(0.2);
+    let half_tan_y = (0.5 * (tan_u - tan_d)).max(0.2);
+
+    let valid = (flags & FLAG_VALID) != 0;
+    let src_tag = if (flags & FLAG_FB_SOCIAL) != 0 {
+        "FB_3D"
+    } else if (flags & FLAG_QUAD_VIEWS) != 0 {
+        "QV_3D"
+    } else {
+        "BLINK"
+    };
+
+    if valid && gaze_tx.is_finite() && gaze_ty.is_finite() {
+        let raw_x = gaze_tx / half_tan_x;
+        let raw_y = -gaze_ty / half_tan_y;
+        return Some((
+            EyeSample {
+                timestamp_s: now_s,
+                raw_x,
+                raw_y,
+                blink_max: 0.0,
+                yaw_deg,
+                pitch_deg,
+                half_tan_x,
+                half_tan_y,
+                valid: true,
+            },
+            src_tag,
+        ));
+    }
+
+    Some((
+        EyeSample {
+            timestamp_s: now_s,
+            raw_x: last_valid_xy.0,
+            raw_y: last_valid_xy.1,
+            blink_max: 1.0,
+            yaw_deg,
+            pitch_deg,
+            half_tan_x,
+            half_tan_y,
+            valid: false,
+        },
+        "BLINK",
+    ))
+}
+
+fn push_log(logs: &mut VecDeque<String>, msg: impl Into<String>) {
+    if logs.len() >= 18 {
+        logs.pop_front();
+    }
+    logs.push_back(msg.into());
+}
+
+pub fn start_engine() -> SharedState {
+    let project_root = AppConfig::find_project_root();
+    let config_path = project_root.join("config.json");
+    let config = AppConfig::load(&config_path);
+    let dirs = default_catalog_dirs(&project_root, &config.cockpit_catalog_dir);
+    let initial_catalog = CockpitCatalog::load(&dirs);
+    let initial_aircraft = initial_catalog.loaded_aircraft.clone();
+    let hook_ok = is_dcs_hook_installed();
+
+    let mut snap = TelemetrySnapshot::default();
+    snap.loaded_aircraft = initial_aircraft;
+    snap.hook_installed = hook_ok;
+
+    let shared = Arc::new(Mutex::new(EngineShared {
+        config: config.clone(),
+        config_path: config_path.clone(),
+        project_root: project_root.clone(),
+        snapshot: snap,
+        commands: VecDeque::new(),
+    }));
+
+    let thread_shared = shared.clone();
+    std::thread::Builder::new()
+        .name("pico-eye-engine".to_string())
+        .spawn(move || run_loop(thread_shared, initial_catalog))
+        .expect("Failed to spawn eye-tracking engine thread");
+
+    shared
+}
+
+fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
+    let (mut cfg, cfg_path, project_root) = {
+        let g = shared.lock().unwrap();
+        (g.config.clone(), g.config_path.clone(), g.project_root.clone())
+    };
+
+    let mut logs: VecDeque<String> = VecDeque::with_capacity(20);
+    push_log(
+        &mut logs,
+        format!(
+            "引擎已启动 · 监听 OpenXR UDP :{} / DCS 座舱 UDP :{}",
+            cfg.layer_port, cfg.cockpit_snap_port
+        ),
+    );
+    if !initial_catalog.loaded_aircraft.is_empty() {
+        push_log(
+            &mut logs,
+            format!("已加载座舱机型: {}", initial_catalog.loaded_aircraft.join(", ")),
+        );
+    }
+
+    let gaze_sock = UdpSocket::bind(("127.0.0.1", cfg.layer_port)).ok();
+    if let Some(s) = &gaze_sock {
+        let _ = s.set_read_timeout(Some(Duration::from_millis(16)));
+    } else {
+        push_log(
+            &mut logs,
+            format!("[WARN] UDP :{} 端口被占用，请关闭旧的 run.py 终端", cfg.layer_port),
+        );
+    }
+
+    let mut snapper = CockpitSnapper::new(initial_catalog, cfg.cockpit_snap_port);
+    let mut stabilizer = GazeStabilizer::new();
+    let mut calibrator = FivePointCalibrator::new();
+    let mut hotkeys = HotkeyTracker::default();
+    let mut dinput = DirectInputManager::new();
+    let mut binding_ctrl = BindingController::default();
+    let mut recording_hint = String::new();
+
+    if !dinput.devices.is_empty() {
+        push_log(
+            &mut logs,
+            format!("已识别外设: {}", dinput.device_names().join(", ")),
+        );
+    }
+
+    let start_instant = Instant::now();
+    let mut paused = false;
+    let mut desktop_test = false;
+    let mut saved_lock_enter = if cfg.lock_enter_radius > 0.0 {
+        cfg.lock_enter_radius
+    } else {
+        0.006
+    };
+
+    let mut last_valid_xy = (0.0f32, 0.0f32);
+    let mut ever_valid = false;
+    let mut hz_win_start = start_instant;
+    let mut hz_win_count: u32 = 0;
+    let mut current_hz: f32 = 0.0;
+    let mut last_source_tag = "WAIT".to_string();
+
+    let mut last_injected_px: Option<(i32, i32)> = None;
+    let mut mouse_owned = false;
+    let mut mouse_last_active_t = 0.0f64;
+    let mut mouse_last_pos = (0i32, 0i32);
+    let mut mouse_yield_gaze_uv = (0.5f32, 0.5f32);
+
+    let mut recenter_until = 0.0f64;
+    let mut recenter_samples: Vec<(f32, f32)> = Vec::new();
+    let mut last_publish = Instant::now() - Duration::from_secs(1);
+
+    let mut udp_buf = [0u8; 2048];
+    let mut last_yaw_deg = 0.0f32;
+    let mut last_pitch_deg = 0.0f32;
+    let mut last_status = "WAIT".to_string();
+    let mut last_target_label;
+    let mut last_target_size;
+    let mut last_snap = SnapResult::default();
+
+    loop {
+        let now_s = start_instant.elapsed().as_secs_f64();
+
+        // 1. Drain commands from UI
+        {
+            let mut g = shared.lock().unwrap();
+            while let Some(cmd) = g.commands.pop_front() {
+                match cmd {
+                    EngineCommand::TogglePause => {
+                        if calibrator.active {
+                            calibrator.cancel();
+                        }
+                        paused = !paused;
+                        last_injected_px = None;
+                        mouse_owned = false;
+                        beep_async(if paused { 520 } else { 880 }, 90, cfg.audio_feedback);
+                        push_log(&mut logs, if paused { "眼追光标已暂停" } else { "眼追光标已恢复" });
+                    }
+                    EngineCommand::StartCalibrate => {
+                        paused = false;
+                        let msg = calibrator.start(now_s);
+                        beep_async(660, 100, cfg.audio_feedback);
+                        push_log(&mut logs, msg);
+                    }
+                    EngineCommand::CancelCalibrate => {
+                        calibrator.cancel();
+                        beep_async(380, 120, cfg.audio_feedback);
+                        push_log(&mut logs, "已取消五点校准");
+                    }
+                    EngineCommand::QuickRecenter => {
+                        calibrator.cancel();
+                        recenter_samples.clear();
+                        recenter_until = now_s + 0.25;
+                        beep_async(1040, 80, cfg.audio_feedback);
+                        push_log(&mut logs, "单点中心归零中（请直视中心 0.25 秒）...");
+                    }
+                    EngineCommand::ResetCalibration => {
+                        calibrator.cancel();
+                        cfg.zero_x = 0.0;
+                        cfg.zero_y = 0.0;
+                        cfg.scale_left = 0.48;
+                        cfg.scale_right = 0.48;
+                        cfg.scale_up = 0.35;
+                        cfg.scale_down = 0.35;
+                        cfg.invert_x = false;
+                        cfg.invert_y = false;
+                        let _ = cfg.save(&cfg_path);
+                        g.config = cfg.clone();
+                        stabilizer.reset(0.5, 0.5);
+                        push_log(&mut logs, "校准参数已恢复默认值");
+                    }
+                    EngineCommand::SetDesktopTest(v) => {
+                        desktop_test = v;
+                        push_log(
+                            &mut logs,
+                            if v {
+                                "桌面测试模式：开启（非 DCS 前台也控鼠标）"
+                            } else {
+                                "桌面测试模式：关闭（仅 DCS.exe 前台生效）"
+                            },
+                        );
+                    }
+                    EngineCommand::UpdateConfig(new_cfg) => {
+                        let cat_changed = new_cfg.cockpit_catalog_dir != cfg.cockpit_catalog_dir;
+                        cfg = new_cfg;
+                        let _ = cfg.save(&cfg_path);
+                        g.config = cfg.clone();
+                        if cat_changed {
+                            let dirs = default_catalog_dirs(&project_root, &cfg.cockpit_catalog_dir);
+                            snapper.catalog = CockpitCatalog::load(&dirs);
+                            g.snapshot.loaded_aircraft = snapper.catalog.loaded_aircraft.clone();
+                        }
+                    }
+                    EngineCommand::ReloadCatalog => {
+                        let dirs = default_catalog_dirs(&project_root, &cfg.cockpit_catalog_dir);
+                        snapper.catalog = CockpitCatalog::load(&dirs);
+                        g.snapshot.loaded_aircraft = snapper.catalog.loaded_aircraft.clone();
+                        push_log(
+                            &mut logs,
+                            format!(
+                                "已重新扫描座舱目录 ({} 款机型)",
+                                snapper.catalog.loaded_aircraft.len()
+                            ),
+                        );
+                    }
+                    EngineCommand::RefreshHookStatus => {
+                        g.snapshot.hook_installed = is_dcs_hook_installed();
+                    }
+                    EngineCommand::StartRecord(target) => {
+                        binding_ctrl.start_recording(target, &mut dinput);
+                        recording_hint = "正在准备录制...".to_string();
+                        push_log(
+                            &mut logs,
+                            match target {
+                                RecordTarget::Keyboard => "开始录制键鼠启停快捷键",
+                                RecordTarget::Joystick => {
+                                    "开始录制外设启停按键（自动屏蔽常按拨片开关）"
+                                }
+                            },
+                        );
+                    }
+                    EngineCommand::CancelRecord => {
+                        binding_ctrl.cancel_recording();
+                        recording_hint.clear();
+                        push_log(&mut logs, "已取消按键录制");
+                    }
+                    EngineCommand::ClearKeyBinding => {
+                        if binding_ctrl.recording_target() == Some(RecordTarget::Keyboard) {
+                            binding_ctrl.cancel_recording();
+                            recording_hint.clear();
+                        }
+                        cfg.toggle_key_binding = HotkeyBinding::None;
+                        let _ = cfg.save(&cfg_path);
+                        g.config = cfg.clone();
+                        push_log(&mut logs, "已清除键鼠启停快捷键");
+                    }
+                    EngineCommand::ClearJoyBinding => {
+                        if binding_ctrl.recording_target() == Some(RecordTarget::Joystick) {
+                            binding_ctrl.cancel_recording();
+                            recording_hint.clear();
+                        }
+                        cfg.toggle_joy_binding = HotkeyBinding::None;
+                        let _ = cfg.save(&cfg_path);
+                        g.config = cfg.clone();
+                        push_log(&mut logs, "已清除外设启停按键");
+                    }
+                    EngineCommand::RefreshJoysticks => {
+                        dinput.refresh_devices();
+                        let names = dinput.device_names();
+                        push_log(
+                            &mut logs,
+                            if names.is_empty() {
+                                "未检测到 DirectInput 摇杆/油门设备".to_string()
+                            } else {
+                                format!("已刷新外设 ({} 台): {}", names.len(), names.join(", "))
+                            },
+                        );
+                    }
+                    EngineCommand::PushLog(msg) => push_log(&mut logs, msg),
+                }
+            }
+        }
+
+        // 2. Poll DirectInput HOTAS + custom toggle binding + auxiliary hotkeys
+        dinput.poll();
+
+        if let Some(outcome) = binding_ctrl.poll_recording(&dinput) {
+            match outcome {
+                RecordOutcome::Pending(hint) => {
+                    recording_hint = hint;
+                }
+                RecordOutcome::Captured(target, new_binding) => {
+                    let lbl = new_binding.display_label();
+                    recording_hint.clear();
+                    match target {
+                        RecordTarget::Keyboard => cfg.toggle_key_binding = new_binding,
+                        RecordTarget::Joystick => cfg.toggle_joy_binding = new_binding,
+                    }
+                    let _ = cfg.save(&cfg_path);
+                    shared.lock().unwrap().config = cfg.clone();
+                    beep_async(1180, 90, cfg.audio_feedback);
+                    push_log(
+                        &mut logs,
+                        format!(
+                            "已绑定{}启停快捷键 -> {lbl}",
+                            if target == RecordTarget::Keyboard {
+                                "键鼠"
+                            } else {
+                                "外设"
+                            }
+                        ),
+                    );
+                }
+                RecordOutcome::Cancelled(reason) => {
+                    recording_hint.clear();
+                    beep_async(420, 80, cfg.audio_feedback);
+                    push_log(&mut logs, reason);
+                }
+            }
+        } else if let Some(triggered_label) = binding_ctrl.poll_toggle(
+            &cfg.toggle_key_binding,
+            &cfg.toggle_joy_binding,
+            &dinput,
+        ) {
+            if calibrator.active {
+                calibrator.cancel();
+            }
+            paused = !paused;
+            last_injected_px = None;
+            mouse_owned = false;
+            beep_async(if paused { 520 } else { 880 }, 90, cfg.audio_feedback);
+            push_log(
+                &mut logs,
+                if paused {
+                    format!("[快捷键 {triggered_label}] 已暂停眼追光标")
+                } else {
+                    format!("[快捷键 {triggered_label}] 已启用眼追光标")
+                },
+            );
+        }
+
+        if !binding_ctrl.is_recording() {
+            for ev in hotkeys.poll() {
+                match ev {
+                    HotkeyEvent::StartCalibrate => {
+                        if calibrator.active {
+                            calibrator.cancel();
+                            beep_async(380, 120, cfg.audio_feedback);
+                            push_log(&mut logs, "[热键] 取消五点校准");
+                        } else {
+                            paused = false;
+                            let msg = calibrator.start(now_s);
+                            beep_async(660, 100, cfg.audio_feedback);
+                            push_log(&mut logs, msg);
+                        }
+                    }
+                    HotkeyEvent::Recenter => {
+                        calibrator.cancel();
+                        recenter_samples.clear();
+                        recenter_until = now_s + 0.25;
+                        beep_async(1040, 80, cfg.audio_feedback);
+                        push_log(&mut logs, "[热键] 快速中心归零中...");
+                    }
+                    HotkeyEvent::ToggleLock => {
+                        if cfg.lock_enter_radius > 0.0 {
+                            saved_lock_enter = cfg.lock_enter_radius;
+                            cfg.lock_enter_radius = 0.0;
+                        } else {
+                            cfg.lock_enter_radius = saved_lock_enter;
+                        }
+                        let _ = cfg.save(&cfg_path);
+                        shared.lock().unwrap().config = cfg.clone();
+                        beep_async(700, 70, cfg.audio_feedback);
+                        push_log(
+                            &mut logs,
+                            format!(
+                                "[热键] 凝视磁吸防抖 -> {}",
+                                if cfg.lock_enter_radius > 0.0 { "开启" } else { "关闭" }
+                            ),
+                        );
+                    }
+                    HotkeyEvent::ToggleSnap => {
+                        cfg.cockpit_snap_enabled = !cfg.cockpit_snap_enabled;
+                        let _ = cfg.save(&cfg_path);
+                        shared.lock().unwrap().config = cfg.clone();
+                        beep_async(if cfg.cockpit_snap_enabled { 900 } else { 460 }, 75, cfg.audio_feedback);
+                        push_log(
+                            &mut logs,
+                            format!(
+                                "[热键] 3D 座舱开关吸附 -> {}",
+                                if cfg.cockpit_snap_enabled { "开启" } else { "关闭" }
+                            ),
+                        );
+                    }
+                    HotkeyEvent::ToggleInjectMode => {
+                        cfg.injection_mode = if cfg.injection_mode == "sendinput" {
+                            "setcursorpos".to_string()
+                        } else {
+                            "sendinput".to_string()
+                        };
+                        let _ = cfg.save(&cfg_path);
+                        shared.lock().unwrap().config = cfg.clone();
+                        beep_async(780, 70, cfg.audio_feedback);
+                        push_log(&mut logs, format!("[热键] 光标注入模式 -> {}", cfg.injection_mode));
+                    }
+                }
+            }
+        }
+
+        // 3. Poll DCS Lua cockpit pose UDP (non-blocking)
+        snapper.poll_udp();
+
+        // 4. Read latest eye gaze UDP packet (blocking up to 16ms, then drain backlog)
+        let mut latest_sample: Option<EyeSample> = None;
+        if let Some(sock) = &gaze_sock {
+            if let Ok(mut n) = sock.recv(&mut udp_buf) {
+                let mut drained = 1u32;
+                let _ = sock.set_nonblocking(true);
+                while let Ok(k) = sock.recv(&mut udp_buf) {
+                    n = k;
+                    drained += 1;
+                }
+                let _ = sock.set_nonblocking(false);
+                let _ = sock.set_read_timeout(Some(Duration::from_millis(16)));
+
+                hz_win_count += drained;
+                let elapsed = hz_win_start.elapsed().as_secs_f32();
+                if elapsed >= 0.5 {
+                    current_hz = hz_win_count as f32 / elapsed;
+                    hz_win_count = 0;
+                    hz_win_start = Instant::now();
+                }
+
+                if let Some((sample, tag)) = decode_layer_packet(&udp_buf[..n], last_valid_xy, now_s) {
+                    if sample.valid {
+                        ever_valid = true;
+                        last_valid_xy = (sample.raw_x, sample.raw_y);
+                        last_source_tag = tag.to_string();
+                        latest_sample = Some(sample);
+                    } else if ever_valid {
+                        last_source_tag = "BLINK".to_string();
+                        latest_sample = Some(sample);
+                    } else {
+                        last_source_tag = "NO_GAZE".to_string();
+                    }
+                }
+            } else {
+                let elapsed = hz_win_start.elapsed().as_secs_f32();
+                if elapsed >= 0.75 {
+                    current_hz = hz_win_count as f32 / elapsed;
+                    hz_win_count = 0;
+                    hz_win_start = Instant::now();
+                }
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(16));
+        }
+
+        // 5. Quick single-point recenter
+        if recenter_until > 0.0 {
+            if let Some(s) = &latest_sample {
+                if s.blink_max < cfg.blink_close_threshold {
+                    recenter_samples.push((s.raw_x, s.raw_y));
+                }
+            }
+            if now_s >= recenter_until {
+                recenter_until = 0.0;
+                if !recenter_samples.is_empty() {
+                    let mut xs: Vec<f32> = recenter_samples.iter().map(|p| p.0).collect();
+                    let mut ys: Vec<f32> = recenter_samples.iter().map(|p| p.1).collect();
+                    xs.sort_by(|a, b| a.total_cmp(b));
+                    ys.sort_by(|a, b| a.total_cmp(b));
+                    let mx = xs[xs.len() / 2];
+                    let my = ys[ys.len() / 2];
+                    cfg.zero_x = (mx * 100000.0).round() / 100000.0;
+                    cfg.zero_y = (my * 100000.0).round() / 100000.0;
+                    let _ = cfg.save(&cfg_path);
+                    shared.lock().unwrap().config = cfg.clone();
+                    stabilizer.reset(0.5, 0.5);
+                    beep_async(1320, 110, cfg.audio_feedback);
+                    push_log(
+                        &mut logs,
+                        format!(
+                            "单点归零完成: zero=({:+.4}, {:+.4}) [{} 帧]",
+                            cfg.zero_x,
+                            cfg.zero_y,
+                            recenter_samples.len()
+                        ),
+                    );
+                } else {
+                    push_log(&mut logs, "单点归零跳过：未收到有效眼动帧");
+                }
+            }
+        }
+
+        // 6. Determine active target viewport
+        let dcs_rect = get_dcs_foreground_rect();
+        let target_rect = if desktop_test || !cfg.only_when_dcs_focused {
+            dcs_rect.or_else(|| Some(get_primary_monitor_rect()))
+        } else {
+            dcs_rect
+        };
+        if let Some(r) = &target_rect {
+            last_target_label = r.label.clone();
+            last_target_size = (r.width, r.height);
+        } else {
+            last_target_label = "等待 DCS 前台".to_string();
+            last_target_size = (0, 0);
+        }
+
+        // 7. Process eye sample
+        if let Some(sample) = latest_sample {
+            last_yaw_deg = sample.yaw_deg;
+            last_pitch_deg = sample.pitch_deg;
+
+            if calibrator.active {
+                if let Some(rect) = &target_rect {
+                    last_status = "CALIB".to_string();
+                    match calibrator.update(now_s, &sample, &cfg) {
+                        CalibStepOutcome::Running {
+                            u,
+                            v,
+                            keepalive_px,
+                            beep_hz,
+                            prompt,
+                        } => {
+                            if let Some((f, d)) = beep_hz {
+                                beep_async(f, d, cfg.audio_feedback);
+                            }
+                            if let Some(p) = prompt {
+                                push_log(&mut logs, p);
+                            }
+                            let px = rect.left + (u * (rect.width - 1) as f32).round() as i32 + keepalive_px;
+                            let py = rect.top + (v * (rect.height - 1) as f32).round() as i32;
+                            move_cursor(px, py, &cfg.injection_mode);
+                            last_injected_px = Some((px, py));
+                        }
+                        CalibStepOutcome::Completed(solved) => {
+                            cfg.zero_x = solved.zero_x;
+                            cfg.zero_y = solved.zero_y;
+                            cfg.scale_left = solved.scale_left;
+                            cfg.scale_right = solved.scale_right;
+                            cfg.scale_up = solved.scale_up;
+                            cfg.scale_down = solved.scale_down;
+                            cfg.invert_x = solved.invert_x;
+                            cfg.invert_y = solved.invert_y;
+                            let _ = cfg.save(&cfg_path);
+                            shared.lock().unwrap().config = cfg.clone();
+                            stabilizer.reset(0.5, 0.5);
+                            beep_async(1480, 140, cfg.audio_feedback);
+                            push_log(
+                                &mut logs,
+                                format!(
+                                    "五点校准完成！zero=({:+.4},{:+.4}) L={:.2} R={:.2} U={:.2} D={:.2}",
+                                    cfg.zero_x,
+                                    cfg.zero_y,
+                                    cfg.scale_left,
+                                    cfg.scale_right,
+                                    cfg.scale_up,
+                                    cfg.scale_down
+                                ),
+                            );
+                        }
+                        CalibStepOutcome::Failed(err) => {
+                            beep_async(320, 220, cfg.audio_feedback);
+                            push_log(&mut logs, format!("五点校准失败: {err}"));
+                        }
+                    }
+                } else {
+                    last_status = "CALIB_WAIT".to_string();
+                }
+            } else {
+                let btn_held = cfg.freeze_on_mouse_buttons && is_mouse_button_held();
+                let mut stab = stabilizer.update(&cfg, &sample, btn_held);
+
+                // Stage 4: 3D Cockpit Switch Snapping
+                let gaze_tx = (sample.raw_x - cfg.zero_x) * sample.half_tan_x;
+                let gaze_ty = -(sample.raw_y - cfg.zero_y) * sample.half_tan_y;
+                let snap = if !stab.blink_frozen && !stab.button_frozen {
+                    snapper.evaluate(
+                        gaze_tx,
+                        gaze_ty,
+                        cfg.cockpit_snap_enabled,
+                        cfg.cockpit_snap_enter_deg,
+                        cfg.cockpit_snap_exit_deg,
+                    )
+                } else {
+                    SnapResult {
+                        aircraft: last_snap.aircraft.clone(),
+                        state: last_snap.state.clone(),
+                        candidates: last_snap.candidates,
+                        paired: last_snap.paired,
+                        ..Default::default()
+                    }
+                };
+
+                if snap.snapped {
+                    let snap_raw_x = (snap.snap_tx / sample.half_tan_x) + cfg.zero_x;
+                    let snap_raw_y = (-snap.snap_ty / sample.half_tan_y) + cfg.zero_y;
+                    let (su, sv) = GazeStabilizer::map_raw_to_uv(&cfg, snap_raw_x, snap_raw_y);
+                    stab.u = su;
+                    stab.v = sv;
+                }
+                last_snap = snap;
+
+                // Smart physical mouse coexistence
+                if !paused && target_rect.is_some() {
+                    let cur_pos = get_cursor_pos();
+                    if !mouse_owned {
+                        if let Some((lx, ly)) = last_injected_px {
+                            let dist = ((cur_pos.0 - lx) as f32).hypot((cur_pos.1 - ly) as f32);
+                            if dist >= cfg.physical_mouse_threshold_px as f32 {
+                                mouse_owned = true;
+                                mouse_last_active_t = now_s;
+                                mouse_last_pos = cur_pos;
+                                mouse_yield_gaze_uv = (stab.u, stab.v);
+                                last_injected_px = None;
+                            }
+                        }
+                    } else {
+                        let moved = ((cur_pos.0 - mouse_last_pos.0) as f32)
+                            .hypot((cur_pos.1 - mouse_last_pos.1) as f32)
+                            >= 2.0;
+                        if moved || btn_held {
+                            mouse_last_active_t = now_s;
+                            mouse_last_pos = cur_pos;
+                            mouse_yield_gaze_uv = (stab.u, stab.v);
+                        } else {
+                            let idle_sec = (now_s - mouse_last_active_t) as f32;
+                            let gaze_shift = (stab.u - mouse_yield_gaze_uv.0)
+                                .hypot(stab.v - mouse_yield_gaze_uv.1);
+                            let can_saccade = idle_sec >= cfg.physical_mouse_yield_sec
+                                && gaze_shift >= cfg.mouse_reclaim_saccade_radius
+                                && !stab.blink_frozen;
+                            let force = idle_sec >= cfg.physical_mouse_force_reclaim_sec
+                                && !stab.blink_frozen;
+                            if can_saccade || force {
+                                mouse_owned = false;
+                            }
+                        }
+                    }
+                } else {
+                    mouse_owned = false;
+                }
+
+                if paused {
+                    last_status = "PAUSED".to_string();
+                } else if target_rect.is_none() {
+                    last_status = "WAIT_DCS".to_string();
+                    last_injected_px = None;
+                } else if mouse_owned {
+                    last_status = "MOUSE_OWN".to_string();
+                } else if let Some(rect) = &target_rect {
+                    let px = rect.left + (stab.u * (rect.width - 1) as f32).round() as i32;
+                    let py = rect.top + (stab.v * (rect.height - 1) as f32).round() as i32;
+                    last_status = if stab.button_frozen {
+                        "BTN_HOLD"
+                    } else if stab.blink_frozen {
+                        "BLINK"
+                    } else if last_snap.snapped {
+                        "SNAP_3D"
+                    } else if stab.fixation_locked {
+                        "LOCKED"
+                    } else {
+                        "RUN"
+                    }
+                    .to_string();
+                    move_cursor(px, py, &cfg.injection_mode);
+                    last_injected_px = Some((px, py));
+                }
+            }
+        } else {
+            last_status = if paused { "PAUSED" } else { "WAIT_XR" }.to_string();
+        }
+
+        // 8. Publish UI snapshot at ~10 Hz (plenty for status & logs, minimal CPU)
+        if last_publish.elapsed() >= Duration::from_millis(100) {
+            last_publish = Instant::now();
+            let mut g = shared.lock().unwrap();
+            let s = &mut g.snapshot;
+            s.status = last_status.clone();
+            s.paused = paused;
+            s.desktop_test = desktop_test;
+            s.hz = current_hz;
+            s.source_tag = last_source_tag.clone();
+            s.yaw_deg = last_yaw_deg;
+            s.pitch_deg = last_pitch_deg;
+            s.target_label = last_target_label.clone();
+            s.target_size = last_target_size;
+            s.aircraft = last_snap.aircraft.clone();
+            s.snap_state = if last_snap.state.is_empty() {
+                "IDLE".to_string()
+            } else {
+                last_snap.state.clone()
+            };
+            s.snap_control_hint = last_snap.control_hint.clone();
+            s.snap_angle_deg = last_snap.angle_deg;
+            s.snap_candidates = last_snap.candidates;
+            s.snap_paired = last_snap.paired;
+            s.calibrating = calibrator.active;
+            s.calib_label = calibrator.current_label();
+            s.recording_target = binding_ctrl.recording_target();
+            s.recording_hint = recording_hint.clone();
+            s.joystick_names = dinput.device_names();
+            s.logs = logs.iter().cloned().collect();
+        }
+    }
+}

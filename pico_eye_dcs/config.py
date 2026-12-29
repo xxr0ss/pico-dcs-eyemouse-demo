@@ -47,7 +47,14 @@ class AppConfig:
     lock_enter_time_ms: float = 110.0  # Dwell duration before engaging magnetic lock
     lock_exit_radius: float = 0.011    # Breakout radius (~2.2% of visible VR FOV)
 
-    # Stage 4: Cockpit ergonomics & smart physical mouse coexistence
+    # Stage 4: 3D Cockpit Switch Snapping (via DCS Lua hook UDP 29778)
+    cockpit_snap_enabled: bool = True
+    cockpit_snap_port: int = 29778
+    cockpit_snap_enter_deg: float = 2.2
+    cockpit_snap_exit_deg: float = 3.2
+    cockpit_catalog_dir: str = ""          # Optional custom dir for aircraft control JSONs
+
+    # Stage 5: Cockpit ergonomics & smart physical mouse coexistence
     freeze_on_mouse_buttons: bool = True         # Freeze gaze while LMB/RMB is held (dragging dials)
     physical_mouse_yield_sec: float = 2.5        # Min idle time after mouse fully stops before saccade reclaim
     physical_mouse_force_reclaim_sec: float = 6.0  # Full idle time to reclaim even without looking away

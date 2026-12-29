@@ -9,6 +9,7 @@ import statistics
 import sys
 import time
 
+from .cockpit_snap import CockpitCatalog, CockpitSnapper, SnapResult, default_catalog_dirs
 from .config import AppConfig
 from .dcs_cursor import (
     HotkeyTracker,
@@ -131,13 +132,26 @@ class FivePointCalibrator:
         return u, v, keepalive, None, None
 
 
-def print_banner(cfg: AppConfig, cfg_path: Path, desktop_test: bool, source_info: str) -> None:
+def print_banner(
+    cfg: AppConfig,
+    cfg_path: Path,
+    desktop_test: bool,
+    source_info: str,
+    loaded_aircraft: list[str],
+) -> None:
     mode_desc = "DESKTOP TEST (controls primary monitor)" if desktop_test else "DCS VR MODE (active when DCS.exe is focused)"
+    snap_desc = (
+        f"ON (enter={cfg.cockpit_snap_enter_deg:.1f}°, exit={cfg.cockpit_snap_exit_deg:.1f}°, "
+        f"catalog={', '.join(loaded_aircraft) if loaded_aircraft else 'none'})"
+        if cfg.cockpit_snap_enabled
+        else "OFF"
+    )
     print("=" * 80)
     print("  PICO DCS EyeMouse Demo")
     print("=" * 80)
     print(f"  Mode       : {mode_desc}")
     print(f"  Eye Source : {source_info}")
+    print(f"  3D Snap    : {snap_desc}")
     print(f"  Config     : {cfg_path}")
     print(
         f"  Calibration: zero=({cfg.zero_x:+.3f},{cfg.zero_y:+.3f})  "
@@ -150,6 +164,7 @@ def print_banner(cfg: AppConfig, cfg_path: Path, desktop_test: bool, source_info
     print("    Ctrl + Shift + R : 快速单点中心归零 (盯正中按一次)")
     print("    Ctrl + Shift + E : 暂停 / 恢复眼追光标")
     print("    Ctrl + Shift + L : 开关凝视磁吸稳像")
+    print("    Ctrl + Shift + S : 开关 3D 座舱开关吸附")
     print("    Ctrl + Shift + M : 切换光标注入模式 (sendinput <-> setcursorpos)")
     print("    Ctrl + C         : 退出程序")
     print("=" * 80)
@@ -197,7 +212,20 @@ def run_app(
             return 1
         source_info = f"UDP {cfg.udp_host}:{cfg.udp_port} (offset +{cfg.blendshape_offset}B, legacy blendshapes)"
 
-    print_banner(cfg, cfg_path, desktop_test, source_info)
+    project_root = Path(__file__).resolve().parent.parent
+    catalog = CockpitCatalog(default_catalog_dirs(project_root, cfg.cockpit_catalog_dir))
+    snapper = CockpitSnapper(
+        catalog=catalog,
+        port=cfg.cockpit_snap_port,
+        enter_deg=cfg.cockpit_snap_enter_deg,
+        exit_deg=cfg.cockpit_snap_exit_deg,
+    )
+    try:
+        snapper.open()
+    except OSError as exc:
+        print(f"[WARN] 3D cockpit snap UDP port {cfg.cockpit_snap_port} unavailable: {exc}")
+
+    print_banner(cfg, cfg_path, desktop_test, source_info, catalog.loaded_aircraft)
     if auto_calibrate:
         print("[INFO] --calibrate armed: calibration will start automatically once DCS (or Desktop) is focused!")
 
@@ -215,6 +243,7 @@ def run_app(
 
     try:
         while True:
+            snapper.poll_udp()
             sample = receiver.read_latest()
             now = time.monotonic()
 
@@ -253,6 +282,11 @@ def run_app(
                     cfg.save(cfg_path)
                     beep_async(700, 70, cfg.audio_feedback)
                     print(f"\n[HOTKEY] Magnetic Fixation Lock -> {state}")
+                elif ev == "toggle_snap":
+                    cfg.cockpit_snap_enabled = not cfg.cockpit_snap_enabled
+                    cfg.save(cfg_path)
+                    beep_async(900 if cfg.cockpit_snap_enabled else 460, 75, cfg.audio_feedback)
+                    print(f"\n[HOTKEY] 3D Cockpit Switch Snapping -> {'ON' if cfg.cockpit_snap_enabled else 'OFF'}")
                 elif ev == "toggle_inject_mode":
                     cfg.injection_mode = "setcursorpos" if cfg.injection_mode == "sendinput" else "sendinput"
                     cfg.save(cfg_path)
@@ -334,9 +368,22 @@ def run_app(
                     print(f"\n[CALIB FAILED] {err}")
                 continue
 
-            # 5. Run 4-stage stabilization pipeline
+            # 5. Run 4-stage stabilization pipeline + optional 3D Cockpit Switch Snapping
             btn_held = cfg.freeze_on_mouse_buttons and is_mouse_button_held()
             stab = stabilizer.update(sample, external_freeze=btn_held)
+
+            snap_res = SnapResult()
+            if isinstance(receiver, LayerUdpReceiver) and not stab.blink_frozen and not stab.button_frozen:
+                half_tx = receiver.last_half_tan_x
+                half_ty = receiver.last_half_tan_y
+                gaze_tx = (sample.raw_x - cfg.zero_x) * half_tx
+                gaze_ty = -(sample.raw_y - cfg.zero_y) * half_ty
+                snap_res = snapper.evaluate(gaze_tx, gaze_ty, enabled=cfg.cockpit_snap_enabled, now_s=now)
+                if snap_res.snapped:
+                    snap_raw_x = (snap_res.snap_tx / half_tx) + cfg.zero_x
+                    snap_raw_y = (-snap_res.snap_ty / half_ty) + cfg.zero_y
+                    su, sv = stabilizer.map_raw_to_uv(snap_raw_x, snap_raw_y)
+                    stab.u, stab.v = su, sv
 
             # 6. Smart physical mouse coexistence (continuous activity tracking + saccade reclaim)
             if not paused and target_rect is not None:
@@ -386,6 +433,8 @@ def run_app(
                     status_tag = "BTN_HOLD"
                 elif stab.blink_frozen:
                     status_tag = "BLINK_HOLD"
+                elif snap_res.snapped:
+                    status_tag = "SNAP_3D"
                 elif stab.fixation_locked:
                     status_tag = "LOCKED"
 
@@ -403,16 +452,18 @@ def run_app(
                     gaze_txt = f"ang=({receiver.last_yaw_deg:+5.1f}°,{receiver.last_pitch_deg:+5.1f}°)"
                 else:
                     gaze_txt = f"raw=({sample.raw_x:+.3f},{sample.raw_y:+.3f})"
+                snap_txt = f" | SNAP:{snap_res.control_hint[:20]}" if snap_res.snapped else ""
                 print(
                     f"\r[{status_tag:11s}] {receiver.current_hz:5.1f}Hz | "
                     f"{gaze_txt} blk={sample.blink_max:.1f} | "
-                    f"uv=({stab.u:.3f},{stab.v:.3f}) px=({px:4d},{py:4d}) | {rect_info:18s}",
+                    f"uv=({stab.u:.3f},{stab.v:.3f}) px=({px:4d},{py:4d}) | {rect_info:18s}{snap_txt}   ",
                     end="",
                     flush=True,
                 )
     except KeyboardInterrupt:
         print("\n[EXIT] Stopped cleanly.")
     finally:
+        snapper.close()
         receiver.close()
     return 0
 

@@ -22,6 +22,7 @@ VK_E = 0x45
 VK_L = 0x4C
 VK_M = 0x4D
 VK_R = 0x52
+VK_S = 0x53
 
 # System metrics
 SM_CXSCREEN = 0
@@ -214,6 +215,7 @@ class HotkeyTracker:
             (VK_C, "start_calibrate"),
             (VK_R, "recenter"),
             (VK_L, "toggle_lock"),
+            (VK_S, "toggle_snap"),
             (VK_M, "toggle_inject_mode"),
         ]
         events: list[str] = []

@@ -230,5 +230,73 @@ class TestPicoDcsEyeMouse(unittest.TestCase):
         self.assertEqual(sample.blink_max, 0.0)
 
 
+    def test_cockpit_3d_snapping_and_hysteresis(self) -> None:
+        import math
+        from pathlib import Path
+        from pico_eye_dcs.cockpit_snap import (
+            CockpitCatalog,
+            CockpitControl,
+            CockpitModel,
+            CockpitSeat,
+            CockpitSnapper,
+            parse_cockpit_packet,
+            project_controls_to_view,
+        )
+
+        # Synthetic aircraft at world (1000, 3000, 5000), heading=0, pitch=0, bank=0
+        # Seat origin=(4.62, 0.67, 0.0), eye_point=(0.06, 0.12, 0.0) -> camera at (1004.68, 3000.79, 5000.0)
+        payload = (
+            "PXC1\tCOCKPIT\t10\t1\tJF-17\t0\t"
+            "1000\t3000\t5000\t0\t0\t0\t"
+            "1004.68\t3000.79\t5000\t"
+            "1\t0\t0\t0\t1\t0\t0\t0\t1"
+        ).encode("utf-8")
+        pkt = parse_cockpit_packet(payload, now_s=10.0)
+        self.assertIsNotNone(pkt)
+        assert pkt is not None
+        self.assertTrue(pkt.paired)
+        self.assertEqual(pkt.aircraft, "JF-17")
+
+        # Put a switch 1.0m directly ahead of eye: cockpit pos = (0.06 + 1.0, 0.12, 0.0)
+        # Put a second switch 10 deg to the right: z = tan(10°) * 1.0
+        model = CockpitModel(
+            aircraft="JF-17",
+            unit_type="JF-17",
+            seats=[CockpitSeat(0, (4.62, 0.67, 0.0), (0.06, 0.12, 0.0), (-0.3, -0.3, -0.3), (0.5, 0.3, 0.3))],
+            controls=[
+                CockpitControl("SW_CENTER", "Master Arm", (1.06, 0.12, 0.0)),
+                CockpitControl("SW_RIGHT", "UFCP ENT", (1.06, 0.12, math.tan(math.radians(10.0)))),
+            ],
+            source_path=Path("synthetic.json"),
+        )
+        proj = project_controls_to_view(pkt, model)
+        self.assertIsNotNone(proj)
+        assert proj is not None
+        self.assertEqual(len(proj), 2)
+        self.assertAlmostEqual(proj[0].tx, 0.0, places=5)
+        self.assertAlmostEqual(proj[0].ty, 0.0, places=5)
+        self.assertAlmostEqual(proj[1].tx, math.tan(math.radians(10.0)), places=4)
+
+        cat = CockpitCatalog([])
+        cat._models["jf17"] = model
+        snapper = CockpitSnapper(cat, enter_deg=2.2, exit_deg=3.2)
+        snapper._latest_packet = pkt
+
+        # Looking 1.5° off center -> snaps to Master Arm
+        res1 = snapper.evaluate(math.tan(math.radians(1.5)), 0.0, enabled=True, now_s=10.05)
+        self.assertTrue(res1.snapped)
+        self.assertEqual(res1.control_name, "SW_CENTER")
+        self.assertAlmostEqual(res1.snap_tx, 0.0, places=5)
+
+        # Drift to 2.8° (between enter 2.2° and exit 3.2°) -> hysteresis keeps lock!
+        res2 = snapper.evaluate(math.tan(math.radians(2.8)), 0.0, enabled=True, now_s=10.06)
+        self.assertTrue(res2.snapped)
+        self.assertEqual(res2.control_name, "SW_CENTER")
+
+        # Drift to 4.0° (> exit 3.2°) -> releases cleanly
+        res3 = snapper.evaluate(math.tan(math.radians(4.0)), 0.0, enabled=True, now_s=10.07)
+        self.assertFalse(res3.snapped)
+
+
 if __name__ == "__main__":
     unittest.main()

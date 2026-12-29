@@ -128,6 +128,8 @@ class LayerUdpReceiver:
         self.current_hz = 0.0
         self.last_yaw_deg = 0.0
         self.last_pitch_deg = 0.0
+        self.last_half_tan_x = math.tan(math.radians(52.5))
+        self.last_half_tan_y = math.tan(math.radians(43.11))
         self.last_source_tag = "WAIT"
         self._last_valid_xy = (0.0, 0.0)
         self._ever_valid = False
@@ -182,6 +184,8 @@ class LayerUdpReceiver:
             self._last_valid_xy = (sample.raw_x, sample.raw_y)
             self.last_yaw_deg = float(meta["yaw_deg"])
             self.last_pitch_deg = float(meta["pitch_deg"])
+            self.last_half_tan_x = float(meta["half_tan_x"])
+            self.last_half_tan_y = float(meta["half_tan_y"])
             self.last_source_tag = str(meta["source"])
             return sample
 

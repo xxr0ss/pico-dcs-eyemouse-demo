@@ -1,0 +1,1279 @@
+use crate::config::AppConfig;
+use crate::engine::{EngineCommand, SharedState, TelemetrySnapshot};
+use crate::input_bind::RecordTarget;
+use crate::win32::{install_dcs_hook, uninstall_dcs_hook};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::theme::{ActiveTheme as _, Theme, ThemeMode};
+use gpui_kit::component::{IconName, Sizable as _, TitleBar, h_flex, v_flex};
+use gpui_kit::*;
+use std::time::Duration;
+
+pub struct EyeMouseApp {
+    shared: SharedState,
+    snapshot: TelemetrySnapshot,
+    config: AppConfig,
+    active_tab: usize,
+}
+
+impl EyeMouseApp {
+    pub fn new(shared: SharedState, cx: &mut Context<Self>) -> Self {
+        let (snapshot, config) = {
+            let g = shared.lock().unwrap();
+            (g.snapshot.clone(), g.config.clone())
+        };
+
+        // Lightweight 10 Hz status refresh loop
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            let keep_going = this
+                .update(cx, |view, cx| {
+                    let (snap, cfg) = {
+                        let g = view.shared.lock().unwrap();
+                        (g.snapshot.clone(), g.config.clone())
+                    };
+                    view.snapshot = snap;
+                    view.config = cfg;
+                    cx.notify();
+                })
+                .is_ok();
+            if !keep_going {
+                break;
+            }
+        })
+        .detach();
+
+        Self {
+            shared,
+            snapshot,
+            config,
+            active_tab: 0,
+        }
+    }
+
+    fn send_cmd(&self, cmd: EngineCommand) {
+        if let Ok(mut g) = self.shared.lock() {
+            g.send(cmd);
+        }
+    }
+
+    fn update_cfg(&mut self, mutate: impl FnOnce(&mut AppConfig)) {
+        let mut next = self.config.clone();
+        mutate(&mut next);
+        self.config = next.clone();
+        self.send_cmd(EngineCommand::UpdateConfig(next));
+    }
+
+    fn status_badge(&self) -> impl IntoElement {
+        let (bg, fg, label) = match self.snapshot.status.as_str() {
+            "SNAP_3D" => (rgb(0x064e3b), rgb(0x34d399), "3D 开关吸附"),
+            "LOCKED" => (rgb(0x1e3a8a), rgb(0x60a5fa), "凝视锁定"),
+            "RUN" => (rgb(0x065f46), rgb(0x6ee7b7), "运行中"),
+            "CALIB" | "CALIB_WAIT" => (rgb(0x4c1d95), rgb(0xc4b5fd), "五点校准中"),
+            "MOUSE_OWN" => (rgb(0x78350f), rgb(0xfcd34d), "物理鼠标接管"),
+            "BLINK" => (rgb(0x312e81), rgb(0xa5b4fc), "眨眼冻结"),
+            "BTN_HOLD" => (rgb(0x7c2d12), rgb(0xfdba74), "按键冻结"),
+            "PAUSED" => (rgb(0x713f12), rgb(0xfde047), "已暂停"),
+            "WAIT_DCS" => (rgb(0x27272a), rgb(0xa1a1aa), "等待 DCS 前台"),
+            _ => (rgb(0x27272a), rgb(0xa1a1aa), "等待 OpenXR"),
+        };
+
+        h_flex()
+            .items_center()
+            .gap_1p5()
+            .px_2()
+            .py_0p5()
+            .rounded_full()
+            .bg(bg)
+            .text_color(fg)
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(div().size(px(6.0)).rounded_full().bg(fg))
+            .child(label)
+    }
+
+    fn render_title_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_dark = cx.theme().mode.is_dark();
+
+        TitleBar::new().child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .pr_2()
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .items_center()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .child("PICO DCS EyeMouse"),
+                        )
+                        .child(self.status_badge()),
+                )
+                .child(
+                    // Inside TitleBar's WindowControlArea::Drag on Windows, WM_NCLBUTTONDOWN
+                    // only skips DefWindowProcW(HTCAPTION) when the GPUI event stops propagation.
+                    div()
+                        .flex_shrink_0()
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            Button::new("btn-theme")
+                                .ghost()
+                                .xsmall()
+                                .icon(if is_dark {
+                                    IconName::Sun
+                                } else {
+                                    IconName::Moon
+                                })
+                                .tooltip(if is_dark {
+                                    "切换为浅色主题"
+                                } else {
+                                    "切换为深色主题"
+                                })
+                                .on_click(|_, _, cx| {
+                                    let next = if cx.theme().mode.is_dark() {
+                                        ThemeMode::Light
+                                    } else {
+                                        ThemeMode::Dark
+                                    };
+                                    Theme::change(next, None, cx);
+                                    cx.refresh_windows();
+                                }),
+                        ),
+                ),
+        )
+    }
+
+    fn render_tab_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let calibrating = self.snapshot.calibrating;
+        let paused = self.snapshot.paused;
+
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .gap_2()
+            .px_4()
+            .pt_1()
+            .items_center()
+            .justify_between()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                TabBar::new("main-tabs")
+                    .underline()
+                    .selected_index(self.active_tab)
+                    .on_click(cx.listener(|view, ix: &usize, _, cx| {
+                        view.active_tab = *ix;
+                        cx.notify();
+                    }))
+                    .child(Tab::new().label("总览与快捷键"))
+                    .child(Tab::new().label("3D 座舱吸附"))
+                    .child(Tab::new().label("稳像与高级")),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1p5()
+                    .pb_1()
+                    .child(if calibrating {
+                        Button::new("btn-calib-cancel")
+                            .danger()
+                            .xsmall()
+                            .label("取消校准")
+                            .on_click(cx.listener(|view, _, _, _| {
+                                view.send_cmd(EngineCommand::CancelCalibrate);
+                            }))
+                    } else {
+                        Button::new("btn-calib-start")
+                            .primary()
+                            .xsmall()
+                            .label("5 点校准")
+                            .on_click(cx.listener(|view, _, _, _| {
+                                view.send_cmd(EngineCommand::StartCalibrate);
+                            }))
+                    })
+                    .child(
+                        Button::new("btn-recenter")
+                            .outline()
+                            .xsmall()
+                            .label("归零")
+                            .on_click(cx.listener(|view, _, _, _| {
+                                view.send_cmd(EngineCommand::QuickRecenter);
+                            })),
+                    )
+                    .child(
+                        Button::new("btn-pause")
+                            .outline()
+                            .xsmall()
+                            .label(if paused { "恢复" } else { "暂停" })
+                            .on_click(cx.listener(|view, _, _, _| {
+                                view.send_cmd(EngineCommand::TogglePause);
+                            })),
+                    ),
+            )
+    }
+
+    // -------------------------------------------------------------------------
+    // Tab 0: 总览与快捷键
+    // -------------------------------------------------------------------------
+    fn render_tab_overview(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .w_full()
+            .gap_3p5()
+            .child(self.render_status_strip(cx))
+            .child(self.render_hotkey_bindings_card(cx))
+            .child(self.render_calib_card(cx))
+    }
+
+    fn render_status_strip(&self, cx: &Context<Self>) -> impl IntoElement {
+        let xr_val = if self.snapshot.hz > 1.0 {
+            format!(
+                "{} · {:.0} Hz ({:+.1}°, {:+.1}°)",
+                self.snapshot.source_tag,
+                self.snapshot.hz,
+                self.snapshot.yaw_deg,
+                self.snapshot.pitch_deg
+            )
+        } else {
+            "等待 DCS OpenXR (:29777)".to_string()
+        };
+
+        let cockpit_val = if self.snapshot.calibrating {
+            self.snapshot.calib_label.clone()
+        } else if self.snapshot.status == "SNAP_3D" {
+            format!(
+                "{} · {}",
+                self.snapshot.aircraft, self.snapshot.snap_control_hint
+            )
+        } else if !self.snapshot.aircraft.is_empty() {
+            format!(
+                "{} · {} ({} 开关{})",
+                self.snapshot.aircraft,
+                self.snapshot.snap_state,
+                self.snapshot.snap_candidates,
+                if self.snapshot.snap_paired { " · 帧同步" } else { "" }
+            )
+        } else {
+            "待机 · 进座舱自动识别".to_string()
+        };
+
+        let win_val = if self.snapshot.target_size.0 > 0 {
+            format!(
+                "{} ({}×{})",
+                self.snapshot.target_label,
+                self.snapshot.target_size.0,
+                self.snapshot.target_size.1
+            )
+        } else {
+            self.snapshot.target_label.clone()
+        };
+
+        h_flex()
+            .w_full()
+            .gap_2p5()
+            .child(self.stat_tile("OpenXR 眼追", xr_val, cx))
+            .child(self.stat_tile("3D 座舱连接", cockpit_val, cx))
+            .child(self.stat_tile("目标窗口", win_val, cx))
+    }
+
+    fn render_hotkey_bindings_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let rec_key = self.snapshot.recording_target == Some(RecordTarget::Keyboard);
+        let rec_joy = self.snapshot.recording_target == Some(RecordTarget::Joystick);
+        let key_label = self.config.toggle_key_binding.display_label();
+        let joy_label = self.config.toggle_joy_binding.display_label();
+        let joy_devices = if self.snapshot.joystick_names.is_empty() {
+            "未检测到摇杆/油门设备".to_string()
+        } else {
+            self.snapshot.joystick_names.join("  ·  ")
+        };
+
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .p_4()
+            .gap_3()
+            .rounded_xl()
+            .bg(cx.theme().secondary)
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("一键启用 / 关闭快捷键"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("键鼠与摇杆/油门独立绑定、同时生效；按一下切换启用/暂停，录制外设时自动屏蔽常按拨片开关。"),
+                    ),
+            )
+            // Row 1: Keyboard / Mouse side button
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .p_3()
+                    .gap_1p5()
+                    .rounded_lg()
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(if rec_key {
+                        Hsla::from(rgb(0x38bdf8))
+                    } else {
+                        cx.theme().border
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("键鼠快捷键"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .bg(cx.theme().secondary)
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(key_label),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(if rec_key {
+                                        Button::new("btn-rec-key-cancel")
+                                            .danger()
+                                            .xsmall()
+                                            .label("取消")
+                                            .on_click(cx.listener(|view, _, _, _| {
+                                                view.send_cmd(EngineCommand::CancelRecord);
+                                            }))
+                                    } else {
+                                        Button::new("btn-rec-key")
+                                            .primary()
+                                            .xsmall()
+                                            .label("录制键鼠")
+                                            .on_click(cx.listener(|view, _, _, _| {
+                                                view.send_cmd(EngineCommand::StartRecord(
+                                                    RecordTarget::Keyboard,
+                                                ));
+                                            }))
+                                    })
+                                    .child(
+                                        Button::new("btn-clear-key")
+                                            .outline()
+                                            .xsmall()
+                                            .label("清除")
+                                            .on_click(cx.listener(|view, _, _, _| {
+                                                view.send_cmd(EngineCommand::ClearKeyBinding);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(if rec_key {
+                                Hsla::from(rgb(0x38bdf8))
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .child(if rec_key {
+                                self.snapshot.recording_hint.clone()
+                            } else {
+                                "支持键盘单键（如 ScrollLock / F9 / Num0）、组合键、鼠标中键/侧键"
+                                    .to_string()
+                            }),
+                    ),
+            )
+            // Row 2: HOTAS / DirectInput Joystick button
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .p_3()
+                    .gap_1p5()
+                    .rounded_lg()
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(if rec_joy {
+                        Hsla::from(rgb(0x38bdf8))
+                    } else {
+                        cx.theme().border
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("外设摇杆 / 油门按键"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .bg(cx.theme().secondary)
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(joy_label),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(if rec_joy {
+                                        Button::new("btn-rec-joy-cancel")
+                                            .danger()
+                                            .xsmall()
+                                            .label("取消")
+                                            .on_click(cx.listener(|view, _, _, _| {
+                                                view.send_cmd(EngineCommand::CancelRecord);
+                                            }))
+                                    } else {
+                                        Button::new("btn-rec-joy")
+                                            .primary()
+                                            .xsmall()
+                                            .label("录制外设")
+                                            .on_click(cx.listener(|view, _, _, _| {
+                                                view.send_cmd(EngineCommand::StartRecord(
+                                                    RecordTarget::Joystick,
+                                                ));
+                                            }))
+                                    })
+                                    .child(
+                                        Button::new("btn-clear-joy")
+                                            .outline()
+                                            .xsmall()
+                                            .label("清除")
+                                            .on_click(cx.listener(|view, _, _, _| {
+                                                view.send_cmd(EngineCommand::ClearJoyBinding);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("btn-refresh-joy")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("刷新")
+                                            .on_click(cx.listener(|view, _, _, _| {
+                                                view.send_cmd(EngineCommand::RefreshJoysticks);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(if rec_joy {
+                                Hsla::from(rgb(0x38bdf8))
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .child(if rec_joy {
+                                self.snapshot.recording_hint.clone()
+                            } else {
+                                format!("DirectInput 128 键后台监听 · {joy_devices}")
+                            }),
+                    ),
+            )
+    }
+
+    fn render_calib_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .p_4()
+            .gap_2p5()
+            .rounded_xl()
+            .bg(cx.theme().secondary)
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("端到端五点直校（零手调 Offset / Scale）"),
+                    )
+                    .child(
+                        div().flex_shrink_0().child(
+                            Button::new("btn-reset-calib")
+                                .ghost()
+                                .xsmall()
+                                .label("重置校准")
+                                .on_click(cx.listener(|view, _, _, _| {
+                                    view.send_cmd(EngineCommand::ResetCalibration);
+                                })),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("进座舱按 Ctrl+Shift+C，跟着 DCS '+' 准星看 5 个点（10 秒），中心与四角一步拉齐。"),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .child(self.sub_tile(
+                        "中心零点 Zero",
+                        format!("{:+.4}, {:+.4}", self.config.zero_x, self.config.zero_y),
+                        cx,
+                    ))
+                    .child(self.sub_tile(
+                        "左右比例 L / R",
+                        format!("{:.3} / {:.3}", self.config.scale_left, self.config.scale_right),
+                        cx,
+                    ))
+                    .child(self.sub_tile(
+                        "上下比例 U / D",
+                        format!("{:.3} / {:.3}", self.config.scale_up, self.config.scale_down),
+                        cx,
+                    )),
+            )
+    }
+
+    // -------------------------------------------------------------------------
+    // Tab 1: 3D 座舱吸附
+    // -------------------------------------------------------------------------
+    fn render_tab_cockpit_snap(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let enabled = self.config.cockpit_snap_enabled;
+        let enter_deg = self.config.cockpit_snap_enter_deg;
+        let exit_deg = self.config.cockpit_snap_exit_deg;
+        let hook_ok = self.snapshot.hook_installed;
+        let aircraft_list = if self.snapshot.loaded_aircraft.is_empty() {
+            "未找到机型 JSON（放入 ./cockpits/ 或保留 DcsEyes 默认目录）".to_string()
+        } else {
+            self.snapshot.loaded_aircraft.join("  ·  ")
+        };
+
+        v_flex()
+            .w_full()
+            .gap_3p5()
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_3()
+                    .rounded_xl()
+                    .bg(cx.theme().secondary)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_3()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("3D 座舱开关磁吸"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("上一帧机位对齐消除高速 2 米偏差，命中后直接走五点直校映射"),
+                                    ),
+                            )
+                            .child(
+                                div().flex_shrink_0().child(
+                                    Switch::new("sw-snap-enable")
+                                        .checked(enabled)
+                                        .on_change(cx.listener(|view, checked, _, _| {
+                                            let v = *checked;
+                                            view.update_cfg(|c| c.cockpit_snap_enabled = v);
+                                        })),
+                                ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(self.stepper_box(
+                                "enter",
+                                "进入吸附半径",
+                                format!("{enter_deg:.1}°"),
+                                cx.listener(|view, _, _, _| {
+                                    view.update_cfg(|c| {
+                                        c.cockpit_snap_enter_deg =
+                                            ((c.cockpit_snap_enter_deg - 0.2).max(0.8) * 10.0)
+                                                .round()
+                                                / 10.0;
+                                    });
+                                }),
+                                cx.listener(|view, _, _, _| {
+                                    view.update_cfg(|c| {
+                                        c.cockpit_snap_enter_deg =
+                                            ((c.cockpit_snap_enter_deg + 0.2).min(5.0) * 10.0)
+                                                .round()
+                                                / 10.0;
+                                        if c.cockpit_snap_exit_deg < c.cockpit_snap_enter_deg + 0.4
+                                        {
+                                            c.cockpit_snap_exit_deg =
+                                                ((c.cockpit_snap_enter_deg + 0.6) * 10.0).round()
+                                                    / 10.0;
+                                        }
+                                    });
+                                }),
+                                cx,
+                            ))
+                            .child(self.stepper_box(
+                                "exit",
+                                "脱离迟滞半径",
+                                format!("{exit_deg:.1}°"),
+                                cx.listener(|view, _, _, _| {
+                                    view.update_cfg(|c| {
+                                        let min_exit = c.cockpit_snap_enter_deg + 0.3;
+                                        c.cockpit_snap_exit_deg =
+                                            ((c.cockpit_snap_exit_deg - 0.2).max(min_exit) * 10.0)
+                                                .round()
+                                                / 10.0;
+                                    });
+                                }),
+                                cx.listener(|view, _, _, _| {
+                                    view.update_cfg(|c| {
+                                        c.cockpit_snap_exit_deg =
+                                            ((c.cockpit_snap_exit_deg + 0.2).min(6.5) * 10.0)
+                                                .round()
+                                                / 10.0;
+                                    });
+                                }),
+                                cx,
+                            )),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_3()
+                    .rounded_xl()
+                    .bg(cx.theme().secondary)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_3()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("DCS Lua Hook 与机型数据"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("独立单文件 Hook，零修改既有脚本，随时可一键卸载"),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap_1p5()
+                                    .child(
+                                        Button::new("btn-hook-install")
+                                            .outline()
+                                            .xsmall()
+                                            .label(if hook_ok { "重装 Hook" } else { "安装 Hook" })
+                                            .on_click(cx.listener(|view, _, _, _| {
+                                                let root =
+                                                    view.shared.lock().unwrap().project_root.clone();
+                                                let msg = match install_dcs_hook(&root) {
+                                                    Ok(m) => m,
+                                                    Err(e) => format!("安装失败: {e}"),
+                                                };
+                                                view.send_cmd(EngineCommand::RefreshHookStatus);
+                                                view.send_cmd(EngineCommand::PushLog(msg));
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("btn-hook-remove")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("卸载")
+                                            .on_click(cx.listener(|view, _, _, _| {
+                                                let msg = match uninstall_dcs_hook() {
+                                                    Ok(m) => m,
+                                                    Err(e) => format!("卸载失败: {e}"),
+                                                };
+                                                view.send_cmd(EngineCommand::RefreshHookStatus);
+                                                view.send_cmd(EngineCommand::PushLog(msg));
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("btn-reload-cat")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("刷新机型")
+                                            .on_click(cx.listener(|view, _, _, _| {
+                                                view.send_cmd(EngineCommand::ReloadCatalog);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .p_3()
+                            .gap_1p5()
+                            .rounded_lg()
+                            .bg(cx.theme().background)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(if hook_ok {
+                                        "Hook 状态：已安装 (Saved Games\\DCS\\Scripts\\Hooks\\pico-eyemouse-cockpit.lua)"
+                                    } else {
+                                        "Hook 状态：未安装"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("已载入机型：{aircraft_list}")),
+                            ),
+                    ),
+            )
+    }
+
+    // -------------------------------------------------------------------------
+    // Tab 2: 稳像与高级
+    // -------------------------------------------------------------------------
+    fn render_tab_advanced(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lock_on = self.config.lock_enter_radius > 0.0;
+        let freeze_btn = self.config.freeze_on_mouse_buttons;
+        let audio_on = self.config.audio_feedback;
+        let desktop_test = self.snapshot.desktop_test;
+        let sendinput = self.config.injection_mode != "setcursorpos";
+        let yield_sec = self.config.physical_mouse_yield_sec;
+        let min_cutoff = self.config.one_euro_min_cutoff;
+
+        let mut log_list = v_flex().gap_1();
+        for line in self.snapshot.logs.iter().rev().take(8) {
+            log_list = log_list.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(line.clone()),
+            );
+        }
+
+        v_flex()
+            .w_full()
+            .gap_3p5()
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_3()
+                    .rounded_xl()
+                    .bg(cx.theme().secondary)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("稳像防抖 & 鼠标共存"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(self.stepper_box(
+                                "cutoff",
+                                "One-Euro 稳像 (越低越稳)",
+                                format!("{min_cutoff:.1} Hz"),
+                                cx.listener(|view, _, _, _| {
+                                    view.update_cfg(|c| {
+                                        c.one_euro_min_cutoff =
+                                            ((c.one_euro_min_cutoff - 0.1).max(0.2) * 10.0).round()
+                                                / 10.0;
+                                    });
+                                }),
+                                cx.listener(|view, _, _, _| {
+                                    view.update_cfg(|c| {
+                                        c.one_euro_min_cutoff =
+                                            ((c.one_euro_min_cutoff + 0.1).min(3.0) * 10.0).round()
+                                                / 10.0;
+                                    });
+                                }),
+                                cx,
+                            ))
+                            .child(self.stepper_box(
+                                "yield",
+                                "实体鼠标礼让时间",
+                                format!("{yield_sec:.1} s"),
+                                cx.listener(|view, _, _, _| {
+                                    view.update_cfg(|c| {
+                                        c.physical_mouse_yield_sec =
+                                            ((c.physical_mouse_yield_sec - 0.5).max(0.5) * 10.0)
+                                                .round()
+                                                / 10.0;
+                                    });
+                                }),
+                                cx.listener(|view, _, _, _| {
+                                    view.update_cfg(|c| {
+                                        c.physical_mouse_yield_sec =
+                                            ((c.physical_mouse_yield_sec + 0.5).min(8.0) * 10.0)
+                                                .round()
+                                                / 10.0;
+                                    });
+                                }),
+                                cx,
+                            )),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(self.toggle_row(
+                                "sw-lock",
+                                "凝视磁吸防抖",
+                                "注视小开关时微颤锁定在原像素",
+                                lock_on,
+                                cx.listener(|view, checked, _, _| {
+                                    let on = *checked;
+                                    view.update_cfg(|c| {
+                                        c.lock_enter_radius = if on { 0.006 } else { 0.0 };
+                                    });
+                                }),
+                                cx,
+                            ))
+                            .child(self.toggle_row(
+                                "sw-btn-freeze",
+                                "按下鼠标键时冻结眼追",
+                                "拧座舱旋钮或长按拖拽时不跑偏",
+                                freeze_btn,
+                                cx.listener(|view, checked, _, _| {
+                                    let on = *checked;
+                                    view.update_cfg(|c| c.freeze_on_mouse_buttons = on);
+                                }),
+                                cx,
+                            ))
+                            .child(self.toggle_row(
+                                "sw-audio",
+                                "VR 提示音",
+                                "启停、校准切换点时播放蜂鸣提示",
+                                audio_on,
+                                cx.listener(|view, checked, _, _| {
+                                    let on = *checked;
+                                    view.update_cfg(|c| c.audio_feedback = on);
+                                }),
+                                cx,
+                            ))
+                            .child(self.toggle_row(
+                                "sw-desktop",
+                                "桌面测试模式",
+                                "允许非 DCS 前台时控制主显示器光标",
+                                desktop_test,
+                                cx.listener(|view, checked, _, _| {
+                                    view.send_cmd(EngineCommand::SetDesktopTest(*checked));
+                                }),
+                                cx,
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .pt_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("光标注入方式"),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .child(if sendinput {
+                                        Button::new("btn-inj-sendinput")
+                                            .xsmall()
+                                            .primary()
+                                            .label("SendInput (推荐)")
+                                            .on_click(cx.listener(|view, _, _, _| {
+                                                view.update_cfg(|c| {
+                                                    c.injection_mode = "sendinput".to_string()
+                                                });
+                                            }))
+                                    } else {
+                                        Button::new("btn-inj-sendinput")
+                                            .xsmall()
+                                            .outline()
+                                            .label("SendInput (推荐)")
+                                            .on_click(cx.listener(|view, _, _, _| {
+                                                view.update_cfg(|c| {
+                                                    c.injection_mode = "sendinput".to_string()
+                                                });
+                                            }))
+                                    })
+                                    .child(if !sendinput {
+                                        Button::new("btn-inj-setpos")
+                                            .xsmall()
+                                            .primary()
+                                            .label("SetCursorPos")
+                                            .on_click(cx.listener(|view, _, _, _| {
+                                                view.update_cfg(|c| {
+                                                    c.injection_mode = "setcursorpos".to_string()
+                                                });
+                                            }))
+                                    } else {
+                                        Button::new("btn-inj-setpos")
+                                            .xsmall()
+                                            .outline()
+                                            .label("SetCursorPos")
+                                            .on_click(cx.listener(|view, _, _, _| {
+                                                view.update_cfg(|c| {
+                                                    c.injection_mode = "setcursorpos".to_string()
+                                                });
+                                            }))
+                                    }),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_2()
+                    .rounded_xl()
+                    .bg(cx.theme().secondary)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("运行日志"),
+                    )
+                    .child(
+                        div()
+                            .p_2p5()
+                            .rounded_lg()
+                            .bg(cx.theme().background)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(log_list),
+                    ),
+            )
+    }
+
+    fn render_footer(&self, cx: &Context<Self>) -> impl IntoElement {
+        let latest = self
+            .snapshot
+            .logs
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "就绪".to_string());
+
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .gap_3()
+            .px_4()
+            .py_2()
+            .items_center()
+            .justify_between()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(latest),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Ctrl+Shift+C 校准 · R 归零 · S 3D"),
+            )
+    }
+
+    fn stat_tile(&self, title: &str, value: String, cx: &Context<Self>) -> impl IntoElement {
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .px_3()
+            .py_2()
+            .gap_0p5()
+            .rounded_lg()
+            .bg(cx.theme().secondary)
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .truncate()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(title.to_string()),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(value),
+            )
+    }
+
+    fn sub_tile(&self, title: &str, value: String, cx: &Context<Self>) -> impl IntoElement {
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .px_2p5()
+            .py_2()
+            .gap_0p5()
+            .rounded_lg()
+            .bg(cx.theme().background)
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .truncate()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(title.to_string()),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(value),
+            )
+    }
+
+    fn toggle_row(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        desc: &'static str,
+        checked: bool,
+        on_change: impl Fn(&bool, &mut Window, &mut App) + 'static,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .gap_3()
+            .items_center()
+            .justify_between()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(title))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(desc),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .child(Switch::new(id).checked(checked).on_change(on_change)),
+            )
+    }
+
+    fn stepper_box(
+        &self,
+        id_prefix: &'static str,
+        label: &'static str,
+        value: String,
+        on_dec: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        on_inc: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        h_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_2()
+            .items_center()
+            .justify_between()
+            .px_2p5()
+            .py_2()
+            .rounded_lg()
+            .bg(cx.theme().background)
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(value),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .child(
+                        Button::new((id_prefix, 0usize))
+                            .outline()
+                            .xsmall()
+                            .label("-")
+                            .on_click(on_dec),
+                    )
+                    .child(
+                        Button::new((id_prefix, 1usize))
+                            .outline()
+                            .xsmall()
+                            .label("+")
+                            .on_click(on_inc),
+                    ),
+            )
+    }
+}
+
+impl Render for EyeMouseApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content: AnyElement = match self.active_tab {
+            1 => self.render_tab_cockpit_snap(cx).into_any_element(),
+            2 => self.render_tab_advanced(cx).into_any_element(),
+            _ => self.render_tab_overview(cx).into_any_element(),
+        };
+
+        v_flex()
+            .size_full()
+            .min_w_0()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(self.render_title_bar(cx))
+            .child(self.render_tab_bar(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .child(div().w_full().min_w_0().px_4().py_3p5().child(content)),
+            )
+            .child(self.render_footer(cx))
+    }
+}

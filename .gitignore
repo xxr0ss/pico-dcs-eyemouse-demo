@@ -14,6 +14,10 @@ openxr_layer/*.lib
 openxr_layer/*.exp
 openxr_layer/*.pdb
 
+# Rust GPUI-Kit UI build artifacts & local cockpit JSONs
+ui/target/
+cockpits/
+
 # Captures / logs / IDE
 *.bin
 *.log
