@@ -16,7 +16,7 @@
 * **原生 OpenXR VR Overlay（固定景深校准靶环 + 状态 HUD）**：在 `xrEndFrame` 通过 D3D11 `XrCompositionLayerQuad` 原生叠加高清晰透明图层（Rust 端通过无锁共享内存渲染，静态零拷贝）：
   * **1.50 m 固定景深五点校准靶环**：中心采用 DCS 标志性明黄色细线 `+` 配青色定位环与顺时针采集进度弧，彻底消除借用游戏光标时在 0.5 m 座舱框与无穷远天空之间来回跳变导致的双眼聚散误差；
   * **顶部轻量 VR 状态 HUD**：启停（`GAZE ACTIVE / PAUSED`）、单点归零（`CENTER ZEROED`）、3D 吸附开关（`3D SNAP ON/OFF`）与菜单校准步骤均有清晰浮窗反馈，无需只靠提示音盲猜。
-* **主菜单 3D 平面防回弹模式（自动切换）**：结合 Lua Hook 自动识别主菜单 / 暂停菜单与座舱（含多人禁导出服防误判），在菜单内融合 `LOCAL` 空间头姿做严格透视射线-平面求交（不用 `atan2`），转头看菜单角落时光标稳稳钉住绝不回缩，并放开全幅面边缘、支持 `Num5` 自动回中与独立菜单 5 点校准。
+* **主菜单 6DoF 3D 平面防回弹模式（自动切换）**：结合 Lua Hook 自动识别主菜单 / 暂停菜单与座舱（含多人禁导出服防误判），在菜单内融合 `LOCAL` 空间头显 **6DoF 旋转 + 平移位置** 做严格透视射线-平面求交（不用 `atan2`），不仅转头看菜单角落时光标稳稳钉住绝不回缩，身体前后左右平移时也能按挂屏距离（默认 `2.0 m`，可在 UI 调节）自动补偿视差，并放开全幅面边缘、支持 `Num5` 自动回中与独立菜单 5 点校准（附 2.6 秒 VR HUD 引导）。
 * **解耦架构、零侵入**：C++ Layer 仅对 `DCS.exe` 生效（其他 VR 应用零开销透明直通），无需重编译或重启 DCS 即可实时调节稳像与吸附参数；可与 DCS 原生眼追 Quad-Views（动态注视点渲染）完美共存。
 * **现代化原生桌面 UI（`gpui-kit`）**：内置基于 [longbridge/gpui-kit](https://github.com/longbridge/gpui-kit)（Rust GPUI GPU 加速）的紧凑三标签页控制台（**总览与快捷键** / **3D 座舱吸附** / **稳像与高级**），支持自定义可拖动标题栏、明暗主题切换、一键安装/卸载 DCS Hook 与参数实时持久化。
 * **键鼠 + HOTAS 外设独立双快捷键（启停 & 5 点校准，屏蔽常按拨片）**：
@@ -28,7 +28,7 @@
   2. **一欧元自适应低通滤波（One-Euro Filter）**：扫视跟手、凝视稳定；
   3. **凝视磁吸死区迟滞**：盯住密集小开关时彻底消除微抖；
   4. **智能物理鼠标让权与扫视接管**：挪动/点击物理鼠标时自动让权不拔河，停手后等视线转向新面板再自然接管。
-* **座舱 / 菜单双模式 10 秒五点自动校准**：座舱内自动弹出 1.50 m 固定景深 VR 靶环，主菜单内自动配顶部 HUD 引导条端到端拟合菜单画布比例，全程无需摘头显。
+* **座舱 / 菜单双模式五点自动校准**：座舱内自动弹出 1.50 m 固定景深 VR 靶环；主菜单内先弹出 2.6 秒 VR HUD 引导提示（说明跟随 DCS 黄色 `+`、坐稳即可、允许自然转头）再自动采集 5 点端到端拟合菜单画布比例，全程无需摘头显。
 * **双前端可选**：既可使用开箱即用的 Rust `gpui-kit` 原生桌面应用（`ui/`），也可直接运行零外部 `pip` 依赖的纯标准库 Python CLI（`run.py`）。
 
 ---
@@ -49,7 +49,7 @@ DCS.exe (OpenXR Focused Session + Native Quad-Views)
 GPUI-Kit Native Desktop UI + 90 Hz Rust Engine (ui/)   OR   Python CLI (run.py)
   ├─ Dual Hotkeys (Toggle + Calibrate): Keyboard/Mouse + DirectInput8 128-Button HOTAS
   ├─ Cockpit Mode (VIEW tangent projection + 1.5 m VR Target Calibration + 3D Switch Snapping)
-  ├─ Menu Mode (LOCAL 3D flat-plane ray-plane intersection + Num5 recenter + 5-Point Menu Calib)
+  ├─ Menu Mode (LOCAL 6DoF 3D flat-plane ray-plane intersection + Num5 recenter + 5-Point Menu Calib)
   ├─ Pre-Blink Lookback Freeze + One-Euro Filter + Magnetic Fixation Lock
   ├─ Continuous Physical Mouse Yield & Saccade Reclaim
   └─ High-DPI / Multi-Monitor SendInput -> DCS Client Window
@@ -163,7 +163,7 @@ cargo run --release
 4. **DCS VR 主菜单与座舱的光标坐标系差异（及 3D 平面射线求交解法）**
    * 在**座舱**里，DCS 的 VR 光标中心 `(0.5, 0.5)` 随头部转动（`VIEW` 空间）；但在**主菜单 / 暂停菜单**里，UI 画布钉死在 3D 世界（`LOCAL` 空间）中不随头动，且比例接近 16:9 平面。
    * 如果菜单里只看眼球相对头部的偏角，转头看向右下角按钮时眼球会相对头部回正到 0°，光标反而会往菜单中心回缩；而用 `atan2 / FOV` 球面等距角映射又会在平面菜单边缘引入明显畸变。
-   * [ui/src/menu_plane.rs](ui/src/menu_plane.rs) 在检测到 `MENU / PAUSED` 时，将校准后的 3D 眼追射线叠加头显 `LOCAL` 姿态转入世界空间，再与竖直锚定的虚拟菜单平面做严格透视射线-平面求交（`mx / mf, my / mf`），同时放开菜单边缘范围并随 `Num5` 自动回中，做到转头与动眼完全一致、边缘不畸变。
+   * [ui/src/menu_plane.rs](ui/src/menu_plane.rs) 在检测到 `MENU / PAUSED` 时，将校准后的 3D 眼追射线结合头显 `LOCAL` **6DoF 姿态与位置** 转入世界空间，再与竖直锚定的虚拟菜单平面（可调挂屏距离 `menu_distance_m`，默认 `2.0 m`）做严格透视射线-平面求交（`hit_x / D, hit_y / D`），同时放开菜单边缘范围并随 `Num5` 自动回中，做到转头、身体平移与动眼完全一致、边缘不畸变。
    * 座舱内直接借 DCS 的 `+` 校准时，光标会随座舱模型与天空在 0.5 m ↔ 无穷远之间跳变，引发双眼聚散误差；[ui/src/vr_overlay.rs](ui/src/vr_overlay.rs) 通过 OpenXR 原生 `XrCompositionLayerQuad` 自绘固定 **1.50 m** 景深的黄色 `+` 靶环彻底消除了这一问题。
 5. **3D 座舱开关吸附的高速飞行 1 帧位置滞后（`prev_pos/prev_att` 对齐）**
    * 在 DCS 的 `onSimulationFrame` 回调中，`Export.LoGetSelfData()`（飞机世界坐标/姿态）往往领先于 `Export.LoGetCameraPosition()`（当帧渲染相机）约 1 帧。在 200 m/s（~720 km/h）巡航时，1 帧（~11 ms）就会产生约 2 米的世界坐标差，直接拿同帧数据投影会导致座舱开关全部偏出视野。

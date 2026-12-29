@@ -13,6 +13,7 @@ pub struct EyeSample {
     pub half_tan_x: f32,
     pub half_tan_y: f32,
     pub head_quat: Option<[f32; 4]>,
+    pub head_pos: Option<[f32; 3]>,
     pub valid: bool,
 }
 
@@ -417,6 +418,7 @@ pub struct FivePointCalibrator {
     pub active: bool,
     pub menu_mode: bool,
     pub step_idx: usize,
+    intro_until: f64,
     step_start_t: f64,
     capture_beeped: bool,
     buf_x: Vec<f32>,
@@ -443,6 +445,7 @@ pub enum CalibStepOutcome {
 }
 
 impl FivePointCalibrator {
+    const MENU_INTRO_SEC: f64 = 2.6;
     const SETTLE_SEC: f64 = 1.35;
     const CAPTURE_SEC: f64 = 0.70;
 
@@ -451,6 +454,7 @@ impl FivePointCalibrator {
             active: false,
             menu_mode: false,
             step_idx: 0,
+            intro_until: 0.0,
             step_start_t: 0.0,
             capture_beeped: false,
             buf_x: Vec::with_capacity(128),
@@ -471,17 +475,34 @@ impl FivePointCalibrator {
         self.active = true;
         self.menu_mode = menu_mode;
         self.step_idx = 0;
-        self.step_start_t = now;
+        self.intro_until = if menu_mode {
+            now + Self::MENU_INTRO_SEC
+        } else {
+            now
+        };
+        self.step_start_t = self.intro_until;
         self.capture_beeped = false;
         self.buf_x.clear();
         self.buf_y.clear();
         self.results = [(0.0, 0.0); 5];
         let first = self.active_points()[0].1;
         if menu_mode {
-            format!("[MENU CALIB 1/5] 请盯住菜单 '+' 光标 -> {first}")
+            format!("[MENU CALIB] 菜单校准将跟随 DCS 原生 '+'（保持坐姿，自然看即可）-> {first}")
         } else {
-            format!("[CALIB 1/5] 请盯住 '+' 准星 -> {first}")
+            format!("[CALIB 1/5] 请盯住 1.5m VR 黄色 '+' 靶环 -> {first}")
         }
+    }
+
+    pub fn is_in_menu_intro(&self, now: f64) -> bool {
+        self.active && self.menu_mode && now < self.intro_until
+    }
+
+    pub fn intro_progress(&self, now: f64) -> f32 {
+        if !self.is_in_menu_intro(now) {
+            return 1.0;
+        }
+        let remain = (self.intro_until - now).clamp(0.0, Self::MENU_INTRO_SEC);
+        (1.0 - remain / Self::MENU_INTRO_SEC) as f32
     }
 
     pub fn cancel(&mut self) {
@@ -535,6 +556,15 @@ impl FivePointCalibrator {
     ) -> CalibStepOutcome {
         let pts = *self.active_points();
         let (_, _, u, v) = pts[self.step_idx];
+        if self.menu_mode && now < self.intro_until {
+            return CalibStepOutcome::Running {
+                u: 0.50,
+                v: 0.50,
+                keepalive_px: 0,
+                beep_hz: None,
+                prompt: None,
+            };
+        }
         let elapsed = now - self.step_start_t;
         let keepalive_px = if ((elapsed / 0.35) as i32) % 2 == 1 { 1 } else { 0 };
         let mut beep_hz = None;

@@ -146,21 +146,34 @@ fn decode_layer_packet(
     let fov_u = read_f32(data, 52);
     let fov_d = read_f32(data, 56);
 
-    let head_quat = if ver >= 2 && data.len() >= LAYER_PACKET_V2_SIZE && (flags & FLAG_HEAD_POSE) != 0 {
-        let q = [
-            read_f32(data, 76),
-            read_f32(data, 80),
-            read_f32(data, 84),
-            read_f32(data, 88),
-        ];
-        if q.iter().all(|v| v.is_finite()) {
-            Some(q)
+    let (head_quat, head_pos) =
+        if ver >= 2 && data.len() >= LAYER_PACKET_V2_SIZE && (flags & FLAG_HEAD_POSE) != 0 {
+            let q = [
+                read_f32(data, 76),
+                read_f32(data, 80),
+                read_f32(data, 84),
+                read_f32(data, 88),
+            ];
+            let quat = if q.iter().all(|v| v.is_finite()) {
+                Some(q)
+            } else {
+                None
+            };
+            let head_flags = read_u32(data, 104);
+            let pos = if (head_flags & 0x2) != 0 {
+                let p = [read_f32(data, 92), read_f32(data, 96), read_f32(data, 100)];
+                if p.iter().all(|v| v.is_finite()) {
+                    Some(p)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (quat, pos)
         } else {
-            None
-        }
-    } else {
-        None
-    };
+            (None, None)
+        };
 
     let tan_l = if fov_l.abs() > 0.05 { fov_l.tan() } else { -(52.5f32.to_radians().tan()) };
     let tan_r = if fov_r.abs() > 0.05 { fov_r.tan() } else { 52.5f32.to_radians().tan() };
@@ -193,6 +206,7 @@ fn decode_layer_packet(
                 half_tan_x,
                 half_tan_y,
                 head_quat,
+                head_pos,
                 valid: true,
             },
             src_tag,
@@ -210,6 +224,7 @@ fn decode_layer_packet(
             half_tan_x,
             half_tan_y,
             head_quat,
+            head_pos,
             valid: false,
         },
         "BLINK",
@@ -410,6 +425,7 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
                         cfg.scale_down = 0.35;
                         cfg.invert_x = false;
                         cfg.invert_y = false;
+                        cfg.menu_distance_m = 2.0;
                         cfg.menu_zero_x = 0.0;
                         cfg.menu_zero_y = 0.0;
                         cfg.menu_scale_left = 0.62;
@@ -771,7 +787,7 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
                         if let Some(hq) = s.head_quat {
                             let gx = (s.raw_x - cfg.zero_x) * s.half_tan_x;
                             let gy = -(s.raw_y - cfg.zero_y) * s.half_tan_y;
-                            if let Some(mp) = menu_plane.project(gx, gy, hq, &cfg) {
+                            if let Some(mp) = menu_plane.project(gx, gy, hq, s.head_pos, &cfg) {
                                 recenter_samples.push((mp.menu_tx, mp.menu_ty));
                             }
                         }
@@ -861,7 +877,7 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
                         if let Some(hq) = sample.head_quat {
                             let gx = (sample.raw_x - cfg.zero_x) * sample.half_tan_x;
                             let gy = -(sample.raw_y - cfg.zero_y) * sample.half_tan_y;
-                            if let Some(mp) = menu_plane.project(gx, gy, hq, &cfg) {
+                            if let Some(mp) = menu_plane.project(gx, gy, hq, sample.head_pos, &cfg) {
                                 calibrator.update_xy(
                                     now_s,
                                     mp.menu_tx,
@@ -911,9 +927,15 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
                                 );
                             } else if let Some(rect) = &target_rect {
                                 if calibrator.menu_mode && cfg.vr_overlay_enabled {
-                                    let (capturing, progress) = calibrator.phase_progress(now_s);
+                                    let in_intro = calibrator.is_in_menu_intro(now_s);
+                                    let (capturing, progress) = if in_intro {
+                                        (false, calibrator.intro_progress(now_s))
+                                    } else {
+                                        calibrator.phase_progress(now_s)
+                                    };
                                     overlay.update_menu_calibration_banner(
                                         true,
+                                        in_intro,
                                         calibrator.step_idx,
                                         calibrator.current_tag(),
                                         capturing,
@@ -999,7 +1021,9 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
                 let mut menu_3d_used = false;
                 let mut stab = if in_menu_mode {
                     if let Some(hq) = sample.head_quat {
-                        if let Some(mp) = menu_plane.project(gaze_tx, gaze_ty, hq, &cfg) {
+                        if let Some(mp) =
+                            menu_plane.project(gaze_tx, gaze_ty, hq, sample.head_pos, &cfg)
+                        {
                             menu_3d_used = true;
                             stabilizer.update_uv(
                                 &cfg,

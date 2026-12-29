@@ -25,7 +25,7 @@ fn main() {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
 
-            let bounds = Bounds::centered(None, size(px(680.0), px(700.0)), cx);
+            let bounds = Bounds::centered(None, size(px(700.0), px(760.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(560.0), px(460.0))),

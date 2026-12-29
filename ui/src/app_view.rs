@@ -588,16 +588,26 @@ impl PicoDcsGazeApp {
                     ),
             )
             .child(
-                div()
+                v_flex()
                     .w_full()
                     .min_w_0()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(if self.config.vr_overlay_enabled && self.config.vr_overlay_calib_target {
-                        "触发校准快捷键后，头显内将浮现固定 1.5 m 景深的黄色 '+' 靶环（10 秒 5 点），无座舱遮挡或景深跳变。"
-                    } else {
-                        "进座舱触发校准快捷键，跟着 DCS '+' 准星看 5 个点（10 秒），中心与四角一步拉齐。"
-                    }),
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("座舱校准：头显内自绘 1.5 m 固定景深黄色 '+' 靶环（消除座舱与天空景深跳变）。"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("菜单校准：跟随 DCS 菜单自带黄色 '+'（丈量 3D 大屏尺寸，转头时光标留原位属正常）。"),
+                    ),
             )
             .child(
                 h_flex()
@@ -605,18 +615,36 @@ impl PicoDcsGazeApp {
                     .min_w_0()
                     .gap_2()
                     .child(self.sub_tile(
-                        "中心零点 Zero",
-                        format!("{:+.4}, {:+.4}", self.config.zero_x, self.config.zero_y),
+                        "座舱零点 / 菜单零点",
+                        format!(
+                            "{:+.3},{:+.3}  |  {:+.3},{:+.3}",
+                            self.config.zero_x,
+                            self.config.zero_y,
+                            self.config.menu_zero_x,
+                            self.config.menu_zero_y
+                        ),
                         cx,
                     ))
                     .child(self.sub_tile(
-                        "左右比例 L / R",
-                        format!("{:.3} / {:.3}", self.config.scale_left, self.config.scale_right),
+                        "座舱比例 L/R · U/D",
+                        format!(
+                            "{:.2}/{:.2} · {:.2}/{:.2}",
+                            self.config.scale_left,
+                            self.config.scale_right,
+                            self.config.scale_up,
+                            self.config.scale_down
+                        ),
                         cx,
                     ))
                     .child(self.sub_tile(
-                        "上下比例 U / D",
-                        format!("{:.3} / {:.3}", self.config.scale_up, self.config.scale_down),
+                        "菜单 6DoF L/R · U/D",
+                        format!(
+                            "{:.2}/{:.2} · {:.2}/{:.2}",
+                            self.config.menu_scale_left,
+                            self.config.menu_scale_right,
+                            self.config.menu_scale_up,
+                            self.config.menu_scale_down
+                        ),
                         cx,
                     )),
             )
@@ -859,6 +887,7 @@ impl PicoDcsGazeApp {
         let sendinput = self.config.injection_mode != "setcursorpos";
         let yield_sec = self.config.physical_mouse_yield_sec;
         let min_cutoff = self.config.one_euro_min_cutoff;
+        let menu_dist = self.config.menu_distance_m;
 
         let mut log_list = v_flex().gap_1();
         for line in self.snapshot.logs.iter().rev().take(8) {
@@ -931,6 +960,26 @@ impl PicoDcsGazeApp {
                                     });
                                 }),
                                 cx,
+                            ))
+                            .child(self.stepper_box(
+                                "menu-dist",
+                                "菜单 6DoF 挂屏距离",
+                                format!("{menu_dist:.1} m"),
+                                cx.listener(|view, _, _, _| {
+                                    view.update_cfg(|c| {
+                                        c.menu_distance_m =
+                                            ((c.menu_distance_m - 0.2).max(0.8) * 10.0).round()
+                                                / 10.0;
+                                    });
+                                }),
+                                cx.listener(|view, _, _, _| {
+                                    view.update_cfg(|c| {
+                                        c.menu_distance_m =
+                                            ((c.menu_distance_m + 0.2).min(4.0) * 10.0).round()
+                                                / 10.0;
+                                    });
+                                }),
+                                cx,
                             )),
                     )
                     .child(
@@ -962,8 +1011,8 @@ impl PicoDcsGazeApp {
                             ))
                             .child(self.toggle_row(
                                 "sw-menu-plane",
-                                "主菜单 3D 平面防回弹模式",
-                                "菜单内融合头显姿态做透视射线求交，转头看边缘不回缩（Num5 自动回中）",
+                                "主菜单 6DoF 3D 平面防回弹模式",
+                                "菜单内融合头显旋转与 3D 平移做射线求交，转头/探身均不偏（Num5 自动回中）",
                                 menu_plane_on,
                                 cx.listener(|view, checked, _, _| {
                                     let on = *checked;

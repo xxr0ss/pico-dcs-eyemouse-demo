@@ -264,6 +264,7 @@ impl VrOverlayWriter {
     pub fn update_menu_calibration_banner(
         &mut self,
         enabled: bool,
+        intro: bool,
         step_idx: usize,
         tag: &str,
         capturing: bool,
@@ -284,8 +285,8 @@ impl VrOverlayWriter {
         self.last_calib_draw = Instant::now();
 
         let (w, h) = (512usize, 112usize);
-        render_menu_calib_banner(&mut self.pixels, w, h, step_idx, tag, capturing, progress);
-        self.publish_frame(w, h, (0.0, 0.29, -CALIB_FIXED_DEPTH_M), (0.42, 0.092));
+        render_menu_calib_banner(&mut self.pixels, w, h, intro, step_idx, tag, capturing, progress);
+        self.publish_frame(w, h, (0.0, 0.29, -CALIB_FIXED_DEPTH_M), (0.44, 0.096));
     }
 
     /// Drives non-calibration VR HUD toasts and auto-hides when expired.
@@ -484,6 +485,7 @@ pub fn render_menu_calib_banner(
     buf: &mut [u8],
     w: usize,
     h: usize,
+    intro: bool,
     step_idx: usize,
     tag: &str,
     capturing: bool,
@@ -497,7 +499,9 @@ pub fn render_menu_calib_banner(
     let r = 24.0;
     let prog = progress.clamp(0.0, 1.0);
 
-    let accent = if capturing {
+    let accent = if intro {
+        (251u8, 191u8, 36u8) // Amber intro notice
+    } else if capturing {
         (52u8, 211u8, 153u8) // Emerald when holding steady
     } else {
         (56u8, 189u8, 248u8) // Sky cyan when moving eyes to next '+'
@@ -506,7 +510,8 @@ pub fn render_menu_calib_banner(
     // Progress bar bounds inside the bottom of the pill
     let bar_left = cx - bx + 28.0;
     let bar_right = cx + bx - 28.0;
-    let bar_fill_x = bar_left + (bar_right - bar_left) * if capturing { prog } else { 0.0 };
+    let show_bar = intro || capturing;
+    let bar_fill_x = bar_left + (bar_right - bar_left) * if show_bar { prog } else { 0.0 };
     let bar_top = h as f32 - 26.0;
     let bar_bot = h as f32 - 18.0;
 
@@ -518,29 +523,34 @@ pub fn render_menu_calib_banner(
             let dy = fy - cy;
             let d = sd_rounded_box(dx, dy, bx, by, r);
 
-            let fill_a = (1.0 - smoothstep(-1.0, 1.0, d)) * 0.86;
+            let fill_a = (1.0 - smoothstep(-1.0, 1.0, d)) * 0.88;
             if fill_a > 0.001 {
                 blend_px(buf, x, y, 13, 18, 28, fill_a);
             }
 
-            let border_a = (1.0 - smoothstep(0.0, 2.2, d.abs())) * 0.78;
+            let border_a = (1.0 - smoothstep(0.0, 2.2, d.abs())) * 0.80;
             if border_a > 0.001 {
                 blend_px(buf, x, y, accent.0, accent.1, accent.2, border_a);
             }
 
             if fx >= bar_left && fx <= bar_right && fy >= bar_top && fy <= bar_bot {
                 blend_px(buf, x, y, 71, 85, 105, 0.55);
-                if capturing && fx <= bar_fill_x {
+                if show_bar && fx <= bar_fill_x {
                     blend_px(buf, x, y, accent.0, accent.1, accent.2, 0.96);
                 }
             }
         }
     }
 
-    let line1 = format!("MENU CALIB {}/5  {}", step_idx + 1, tag);
-    let line2 = if capturing { "HOLD STEADY" } else { "LOOK AT DCS +" };
-    draw_text_centered(buf, w, 24, &line1, 3, (241, 245, 249));
-    draw_text_centered(buf, w, 56, line2, 2, accent);
+    if intro {
+        draw_text_centered(buf, w, 24, "MENU CALIB: FOLLOW DCS +", 3, (255, 226, 46));
+        draw_text_centered(buf, w, 56, "SIT STEADY - HEAD TURN OK", 2, (226, 232, 240));
+    } else {
+        let line1 = format!("MENU CALIB {}/5  {}", step_idx + 1, tag);
+        let line2 = if capturing { "HOLD STEADY" } else { "LOOK AT DCS +" };
+        draw_text_centered(buf, w, 24, &line1, 3, (241, 245, 249));
+        draw_text_centered(buf, w, 56, line2, 2, accent);
+    }
 }
 
 pub fn render_toast(buf: &mut [u8], w: usize, h: usize, text: &str, tone: ToastTone) {

@@ -40,6 +40,7 @@
   "vr_overlay_enabled": true,
   "vr_overlay_calib_target": true,
   "menu_plane_enabled": true,
+  "menu_distance_m": 2.0,
   "menu_zero_x": 0.0,
   "menu_zero_y": 0.0,
   "menu_scale_left": 0.62,

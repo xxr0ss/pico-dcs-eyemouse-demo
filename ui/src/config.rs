@@ -117,8 +117,9 @@ pub struct AppConfig {
     pub vr_overlay_enabled: bool,
     pub vr_overlay_calib_target: bool,
 
-    // Stage 6: 3D flat-plane menu projection (LOCAL head + eye ray-plane intersection)
+    // Stage 6: 6DoF 3D flat-plane menu projection (LOCAL head pos+rot + eye ray-plane intersection)
     pub menu_plane_enabled: bool,
+    pub menu_distance_m: f32,
     pub menu_zero_x: f32,
     pub menu_zero_y: f32,
     pub menu_scale_left: f32,
@@ -182,6 +183,7 @@ impl Default for AppConfig {
             vr_overlay_calib_target: true,
 
             menu_plane_enabled: true,
+            menu_distance_m: 2.0,
             menu_zero_x: 0.0,
             menu_zero_y: 0.0,
             menu_scale_left: 0.62,
