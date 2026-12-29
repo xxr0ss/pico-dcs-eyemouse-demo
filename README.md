@@ -54,7 +54,9 @@ GPUI-Kit Native Desktop UI + 90 Hz Rust Engine (ui/)   OR   Python CLI (run.py)
 
 ## 快速开始
 
-### 1. 环境准备
+> **免编译直接用（推荐）**：前往 [GitHub Releases](https://github.com/xxr0ss/pico-dcs-gaze/releases) 下载 `pico-dcs-gaze-v*-win64.zip` 便携包解压到固定目录（已预编译 `pico-dcs-gaze-ui.exe` 与 `XR_APILAYER_PICO_dcs_gaze.dll`，无需安装 Visual Studio / Rust / Python），只需执行一次 `openxr_layer\install_layer.ps1` 注册 Layer，然后双击运行 `pico-dcs-gaze-ui.exe` 即可。
+
+### 1. 环境准备（仅源码编译需要）
 * **系统**：Windows 10 / 11 x64
 * **串流软件**：PICO Connect（支持 PICO Space Pro 原生 OpenXR 运行时的版本）
 * **C++ 编译工具**（首次编译 OpenXR Layer DLL 需要）：Visual Studio 2019/2022（勾选“使用 C++ 的桌面开发”或 Build Tools）
@@ -173,6 +175,9 @@ cargo run --release
 
 ```text
 pico-dcs-gaze/
+├── .github/
+│   └── workflows/
+│       └── release.yml                          # GitHub Actions 自动构建 Windows x64 便携包并发布 Release
 ├── docs/
 │   └── ui-main.png                              # 桌面 UI 主界面截图
 ├── ui/                                          # 基于 longbridge/gpui-kit 的原生桌面 UI + 90 Hz Rust 引擎

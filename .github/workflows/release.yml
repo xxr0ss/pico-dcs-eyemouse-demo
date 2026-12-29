@@ -1,0 +1,131 @@
+name: Build & Release (Windows x64)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_label:
+        description: "Archive version label for manual build (e.g. dev or v0.2.0-rc1)"
+        required: false
+        default: "dev"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64 Portable Bundle
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python (for unit tests)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ui -> target
+
+      - name: Run Python unit tests
+        shell: pwsh
+        run: python -m unittest test_pipeline.py -v
+
+      - name: Run Rust unit tests
+        shell: pwsh
+        run: cargo test --manifest-path ui/Cargo.toml --locked
+
+      - name: Build OpenXR API Layer DLL (MSVC x64)
+        shell: cmd
+        run: |
+          call openxr_layer\build.bat
+          if not exist openxr_layer\XR_APILAYER_PICO_dcs_gaze.dll exit /b 1
+
+      - name: Build Rust GPUI-Kit Desktop UI (release)
+        shell: pwsh
+        run: cargo build --release --manifest-path ui/Cargo.toml --locked
+
+      - name: Package portable Windows x64 ZIP
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $ver = "${{ github.ref_name }}"
+          } else {
+            $ver = "${{ github.event.inputs.tag_label }}"
+            if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "dev" }
+          }
+
+          $stageRoot = Join-Path $PWD "dist\pico-dcs-gaze"
+          $outDir    = Join-Path $PWD "release"
+          New-Item -ItemType Directory -Force -Path $stageRoot, "$stageRoot\openxr_layer", "$stageRoot\dcs_hook", $outDir | Out-Null
+
+          # Rust desktop UI binary
+          Copy-Item "ui\target\release\pico-dcs-gaze-ui.exe" "$stageRoot\pico-dcs-gaze-ui.exe"
+
+          # OpenXR API Layer DLL + manifest + install/uninstall scripts
+          Copy-Item "openxr_layer\XR_APILAYER_PICO_dcs_gaze.dll"  "$stageRoot\openxr_layer\"
+          Copy-Item "openxr_layer\XR_APILAYER_PICO_dcs_gaze.json" "$stageRoot\openxr_layer\"
+          Copy-Item "openxr_layer\install_layer.ps1"              "$stageRoot\openxr_layer\"
+          Copy-Item "openxr_layer\uninstall_layer.ps1"            "$stageRoot\openxr_layer\"
+
+          # DCS GameGUI Lua Hook + install/uninstall scripts
+          Copy-Item "dcs_hook\pico-dcs-gaze-cockpit.lua" "$stageRoot\dcs_hook\"
+          Copy-Item "dcs_hook\install_hook.ps1"          "$stageRoot\dcs_hook\"
+          Copy-Item "dcs_hook\uninstall_hook.ps1"        "$stageRoot\dcs_hook\"
+
+          # Docs & config template
+          Copy-Item "config.example.json" "$stageRoot\"
+          Copy-Item "README.md"           "$stageRoot\"
+          Copy-Item "LICENSE"             "$stageRoot\"
+
+          $zipName = "pico-dcs-gaze-$ver-win64.zip"
+          $zipPath = Join-Path $outDir $zipName
+          Compress-Archive -Path $stageRoot -DestinationPath $zipPath -Force
+
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Out-File -FilePath (Join-Path $outDir "SHA256SUMS.txt") -Encoding ascii -NoNewline
+
+          Write-Output "version=$ver" >> $env:GITHUB_OUTPUT
+          Write-Output "zip_name=$zipName" >> $env:GITHUB_OUTPUT
+          Get-ChildItem $outDir | Select-Object Name, Length
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pico-dcs-gaze-${{ steps.package.outputs.version }}-win64
+          path: |
+            release/*.zip
+            release/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release/*.zip
+            release/SHA256SUMS.txt
+          body: |
+            ### 快速使用 / Quick Start (Windows x64 Portable)
+
+            1. 解压 `pico-dcs-gaze-${{ steps.package.outputs.version }}-win64.zip` 到任意固定目录（无需安装 Python / Rust / Visual Studio）。
+            2. 在解压目录的 PowerShell 中注册 OpenXR API Layer（免管理员权限）：
+               ```powershell
+               powershell -ExecutionPolicy Bypass -File openxr_layer\install_layer.ps1
+               ```
+            3. 双击运行 **`pico-dcs-gaze-ui.exe`**（如需 3D 座舱开关吸附，可直接在 UI 的「3D 座舱吸附」页一键安装 DCS Lua Hook）。
+
+            > 详细配置（PICO Connect 原生 OpenXR 运行时、DCS 设置、座舱 5 点校准与热键绑定）见 [README.md](https://github.com/${{ github.repository }}#readme)。
