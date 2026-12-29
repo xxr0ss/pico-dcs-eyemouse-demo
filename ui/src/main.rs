@@ -6,6 +6,8 @@ mod config;
 mod engine;
 mod gaze_filter;
 mod input_bind;
+mod menu_plane;
+mod vr_overlay;
 mod win32;
 
 use app_view::PicoDcsGazeApp;

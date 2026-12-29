@@ -49,7 +49,7 @@ def decode_layer_packet(
         _lf_d,
     ) = struct.unpack_from(LAYER_PACKET_FMT, data, 0)
 
-    if magic != LAYER_MAGIC or ver != 1:
+    if magic != LAYER_MAGIC or ver not in (1, 2):
         return None, meta
 
     now = time.monotonic() if now_s is None else now_s

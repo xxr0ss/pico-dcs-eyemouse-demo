@@ -434,6 +434,20 @@ impl CockpitSnapper {
         }
     }
 
+    /// Returns true when DCS is confirmed to be in the Main Menu or Pause Menu
+    /// (never misclassifies active multiplayer no-export cockpits).
+    pub fn is_menu_active(&self, hook_installed: bool) -> bool {
+        match &self.latest_packet {
+            Some(pkt) => match pkt.state.as_str() {
+                "MENU" | "PAUSED" => true,
+                "COCKPIT" | "COCKPIT_NOEXPORT" => pkt.received_at.elapsed().as_secs_f32() > 1.2,
+                _ => false,
+            },
+            // If hook is installed and no simulation frame has arrived yet, DCS is on the Main Menu.
+            None => hook_installed,
+        }
+    }
+
     pub fn evaluate(
         &mut self,
         gaze_tx: f32,

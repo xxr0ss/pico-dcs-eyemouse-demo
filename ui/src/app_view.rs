@@ -77,6 +77,7 @@ impl PicoDcsGazeApp {
     fn status_badge(&self) -> impl IntoElement {
         let (bg, fg, label) = match self.snapshot.status.as_str() {
             "SNAP_3D" => (rgb(0x064e3b), rgb(0x34d399), "3D 开关吸附"),
+            "MENU_3D" => (rgb(0x0c4a6e), rgb(0x38bdf8), "菜单 3D 平面"),
             "LOCKED" => (rgb(0x1e3a8a), rgb(0x60a5fa), "凝视锁定"),
             "RUN" => (rgb(0x065f46), rgb(0x6ee7b7), "运行中"),
             "CALIB" | "CALIB_WAIT" => (rgb(0x4c1d95), rgb(0xc4b5fd), "五点校准中"),
@@ -592,7 +593,11 @@ impl PicoDcsGazeApp {
                     .min_w_0()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("进座舱触发校准快捷键，跟着 DCS '+' 准星看 5 个点（10 秒），中心与四角一步拉齐。"),
+                    .child(if self.config.vr_overlay_enabled && self.config.vr_overlay_calib_target {
+                        "触发校准快捷键后，头显内将浮现固定 1.5 m 景深的黄色 '+' 靶环（10 秒 5 点），无座舱遮挡或景深跳变。"
+                    } else {
+                        "进座舱触发校准快捷键，跟着 DCS '+' 准星看 5 个点（10 秒），中心与四角一步拉齐。"
+                    }),
             )
             .child(
                 h_flex()
@@ -847,6 +852,9 @@ impl PicoDcsGazeApp {
         let lock_on = self.config.lock_enter_radius > 0.0;
         let freeze_btn = self.config.freeze_on_mouse_buttons;
         let audio_on = self.config.audio_feedback;
+        let vr_overlay_on = self.config.vr_overlay_enabled;
+        let vr_calib_target_on = self.config.vr_overlay_calib_target;
+        let menu_plane_on = self.config.menu_plane_enabled;
         let desktop_test = self.snapshot.desktop_test;
         let sendinput = self.config.injection_mode != "setcursorpos";
         let yield_sec = self.config.physical_mouse_yield_sec;
@@ -949,6 +957,39 @@ impl PicoDcsGazeApp {
                                 cx.listener(|view, checked, _, _| {
                                     let on = *checked;
                                     view.update_cfg(|c| c.freeze_on_mouse_buttons = on);
+                                }),
+                                cx,
+                            ))
+                            .child(self.toggle_row(
+                                "sw-menu-plane",
+                                "主菜单 3D 平面防回弹模式",
+                                "菜单内融合头显姿态做透视射线求交，转头看边缘不回缩（Num5 自动回中）",
+                                menu_plane_on,
+                                cx.listener(|view, checked, _, _| {
+                                    let on = *checked;
+                                    view.update_cfg(|c| c.menu_plane_enabled = on);
+                                }),
+                                cx,
+                            ))
+                            .child(self.toggle_row(
+                                "sw-vr-overlay",
+                                "VR 内悬浮 HUD 提示",
+                                "通过 OpenXR 合成层在头显内显示启停/校准状态提示",
+                                vr_overlay_on,
+                                cx.listener(|view, checked, _, _| {
+                                    let on = *checked;
+                                    view.update_cfg(|c| c.vr_overlay_enabled = on);
+                                }),
+                                cx,
+                            ))
+                            .child(self.toggle_row(
+                                "sw-vr-calib",
+                                "固定景深 VR 校准靶点 (1.5 m)",
+                                "校准时自绘固定景深黄色 '+' 靶环，避免游戏光标忽远忽近",
+                                vr_calib_target_on,
+                                cx.listener(|view, checked, _, _| {
+                                    let on = *checked;
+                                    view.update_cfg(|c| c.vr_overlay_calib_target = on);
                                 }),
                                 cx,
                             ))

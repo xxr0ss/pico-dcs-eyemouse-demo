@@ -36,5 +36,14 @@
   "physical_mouse_threshold_px": 6,
   "injection_mode": "sendinput",
   "only_when_dcs_focused": true,
-  "audio_feedback": true
+  "audio_feedback": true,
+  "vr_overlay_enabled": true,
+  "vr_overlay_calib_target": true,
+  "menu_plane_enabled": true,
+  "menu_zero_x": 0.0,
+  "menu_zero_y": 0.0,
+  "menu_scale_left": 0.62,
+  "menu_scale_right": 0.62,
+  "menu_scale_up": 0.82,
+  "menu_scale_down": 0.82
 }

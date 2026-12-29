@@ -12,7 +12,11 @@
 
 ## 核心特性
 
-* **真 3D 原生眼追（零漂移、零厂商 SDK）**：通过极薄的 C++ OpenXR API Layer 在 `DCS.exe` 同一 OpenXR 焦点会话内读取 `XR_FB_eye_tracking_social`（并支持 `XR_VARJO_quad_views` 眼追中心兜底）以及当帧精确 FOV，以 90 Hz 通过本地 UDP（`127.0.0.1:29777`）转发给外部控制端。
+* **真 3D 原生眼追（零漂移、零厂商 SDK）**：通过极薄的 C++ OpenXR API Layer 在 `DCS.exe` 同一 OpenXR 焦点会话内读取 `XR_FB_eye_tracking_social`（并支持 `XR_VARJO_quad_views` 眼追中心兜底）、当帧精确 FOV 以及 `LOCAL` 空间头显 6DoF 姿态，以 90 Hz 通过本地 UDP（`127.0.0.1:29777`）转发给外部控制端。
+* **原生 OpenXR VR Overlay（固定景深校准靶环 + 状态 HUD）**：在 `xrEndFrame` 通过 D3D11 `XrCompositionLayerQuad` 原生叠加高清晰透明图层（Rust 端通过无锁共享内存渲染，静态零拷贝）：
+  * **1.50 m 固定景深五点校准靶环**：中心采用 DCS 标志性明黄色细线 `+` 配青色定位环与顺时针采集进度弧，彻底消除借用游戏光标时在 0.5 m 座舱框与无穷远天空之间来回跳变导致的双眼聚散误差；
+  * **顶部轻量 VR 状态 HUD**：启停（`GAZE ACTIVE / PAUSED`）、单点归零（`CENTER ZEROED`）、3D 吸附开关（`3D SNAP ON/OFF`）与菜单校准步骤均有清晰浮窗反馈，无需只靠提示音盲猜。
+* **主菜单 3D 平面防回弹模式（自动切换）**：结合 Lua Hook 自动识别主菜单 / 暂停菜单与座舱（含多人禁导出服防误判），在菜单内融合 `LOCAL` 空间头姿做严格透视射线-平面求交（不用 `atan2`），转头看菜单角落时光标稳稳钉住绝不回缩，并放开全幅面边缘、支持 `Num5` 自动回中与独立菜单 5 点校准。
 * **解耦架构、零侵入**：C++ Layer 仅对 `DCS.exe` 生效（其他 VR 应用零开销透明直通），无需重编译或重启 DCS 即可实时调节稳像与吸附参数；可与 DCS 原生眼追 Quad-Views（动态注视点渲染）完美共存。
 * **现代化原生桌面 UI（`gpui-kit`）**：内置基于 [longbridge/gpui-kit](https://github.com/longbridge/gpui-kit)（Rust GPUI GPU 加速）的紧凑三标签页控制台（**总览与快捷键** / **3D 座舱吸附** / **稳像与高级**），支持自定义可拖动标题栏、明暗主题切换、一键安装/卸载 DCS Hook 与参数实时持久化。
 * **键鼠 + HOTAS 外设独立双快捷键（启停 & 5 点校准，屏蔽常按拨片）**：
@@ -24,7 +28,7 @@
   2. **一欧元自适应低通滤波（One-Euro Filter）**：扫视跟手、凝视稳定；
   3. **凝视磁吸死区迟滞**：盯住密集小开关时彻底消除微抖；
   4. **智能物理鼠标让权与扫视接管**：挪动/点击物理鼠标时自动让权不拔河，停手后等视线转向新面板再自然接管。
-* **座舱内 10 秒五点自动校准**：直接复用 DCS 自己的 VR `+` 准星作为标靶，全程蜂鸣提示音引导，无需摘头显。
+* **座舱 / 菜单双模式 10 秒五点自动校准**：座舱内自动弹出 1.50 m 固定景深 VR 靶环，主菜单内自动配顶部 HUD 引导条端到端拟合菜单画布比例，全程无需摘头显。
 * **双前端可选**：既可使用开箱即用的 Rust `gpui-kit` 原生桌面应用（`ui/`），也可直接运行零外部 `pip` 依赖的纯标准库 Python CLI（`run.py`）。
 
 ---
@@ -36,15 +40,16 @@ PICO Space Pro (PICO OS 6) / OpenXR Eye-Tracking Headset
   │  PICO Connect (Native OpenXR Runtime: PicoStreaming-OpenXR)
   ▼
 DCS.exe (OpenXR Focused Session + Native Quad-Views)
-  │  ├─ Hooked by: XR_APILAYER_PICO_dcs_gaze.dll (~300 lines C++, pure OpenXR ABI)
-  │  │    └─ 76-byte UDP ("PXEY") -> 127.0.0.1:29777 @ 90 Hz (3D Gaze + FOV)
-  │  └─ DCS GameGUI Lua Hook: pico-dcs-gaze-cockpit.lua (optional 3D snapping)
-  │       └─ Tab-separated UDP ("PXC1") -> 127.0.0.1:29778 (1-frame aligned pose)
+  │  ├─ Hooked by: XR_APILAYER_PICO_dcs_gaze.dll (pure OpenXR ABI + D3D11 Quad Overlay)
+  │  │    ├─ 108-byte UDP v2 ("PXEY") -> 127.0.0.1:29777 @ 90 Hz (3D Gaze + FOV + LOCAL Head Pose)
+  │  │    └─ Shared Memory ("Local\PicoDcsGazeOverlayV1") <- Rust VR HUD & 1.5 m Calibration Target
+  │  └─ DCS GameGUI Lua Hook: pico-dcs-gaze-cockpit.lua (MENU / PAUSED / COCKPIT + 1-frame pose)
+  │       └─ Tab-separated UDP ("PXC1") -> 127.0.0.1:29778
   ▼
 GPUI-Kit Native Desktop UI + 90 Hz Rust Engine (ui/)   OR   Python CLI (run.py)
   ├─ Dual Hotkeys (Toggle + Calibrate): Keyboard/Mouse + DirectInput8 128-Button HOTAS
-  ├─ 3D Tangent-Plane Projection + 5-Point Direct Crosshair Calibration
-  ├─ 3D Cockpit Control Projection & Angular Hysteresis Snapping (2.2° / 3.2°)
+  ├─ Cockpit Mode (VIEW tangent projection + 1.5 m VR Target Calibration + 3D Switch Snapping)
+  ├─ Menu Mode (LOCAL 3D flat-plane ray-plane intersection + Num5 recenter + 5-Point Menu Calib)
   ├─ Pre-Blink Lookback Freeze + One-Euro Filter + Magnetic Fixation Lock
   ├─ Continuous Physical Mouse Yield & Saccade Reclaim
   └─ High-DPI / Multi-Monitor SendInput -> DCS Client Window
@@ -155,9 +160,11 @@ cargo run --release
 3. **`PicoStreaming-OpenXR` 中 `xrGetEyeGazesFB` 的 `+Z` 轴翻转坑**
    * 实测在 `PicoStreaming-OpenXR` 运行时下，`xrGetEyeGazesFB` 返回的视线姿态在标准 `-Z` 前向四元数旋转下指向 `+Z`（Z 轴反了 180°），而 `+X`（右）与 `+Y`（上）符号保持正确。
    * 在 [openxr_layer/layer.cpp](openxr_layer/layer.cpp) 中通过 `std::fabs(gz)` 取前向分量，可以同时兼容标准 `-Z` 和 `+Z` 两类 OpenXR 运行时。
-4. **DCS VR 主菜单与座舱的光标坐标系差异**
-   * DCS **主菜单（机库界面）** 的菜单面板是固定在三维世界里的，不随头部转动，因此主菜单无法作为眼追校准基准；必须进入**飞机座舱**并按 `Num5` 复位坐姿高度后再做校准。
-   * DCS VR 的可视视野大约只覆盖其桌面窗口中部的 50% 左右，因此校准靶点需放在甜点区（如 `0.37~0.63`）并相应缩小磁吸死区半径，避免靶点贴边导致眼动畸变。
+4. **DCS VR 主菜单与座舱的光标坐标系差异（及 3D 平面射线求交解法）**
+   * 在**座舱**里，DCS 的 VR 光标中心 `(0.5, 0.5)` 随头部转动（`VIEW` 空间）；但在**主菜单 / 暂停菜单**里，UI 画布钉死在 3D 世界（`LOCAL` 空间）中不随头动，且比例接近 16:9 平面。
+   * 如果菜单里只看眼球相对头部的偏角，转头看向右下角按钮时眼球会相对头部回正到 0°，光标反而会往菜单中心回缩；而用 `atan2 / FOV` 球面等距角映射又会在平面菜单边缘引入明显畸变。
+   * [ui/src/menu_plane.rs](ui/src/menu_plane.rs) 在检测到 `MENU / PAUSED` 时，将校准后的 3D 眼追射线叠加头显 `LOCAL` 姿态转入世界空间，再与竖直锚定的虚拟菜单平面做严格透视射线-平面求交（`mx / mf, my / mf`），同时放开菜单边缘范围并随 `Num5` 自动回中，做到转头与动眼完全一致、边缘不畸变。
+   * 座舱内直接借 DCS 的 `+` 校准时，光标会随座舱模型与天空在 0.5 m ↔ 无穷远之间跳变，引发双眼聚散误差；[ui/src/vr_overlay.rs](ui/src/vr_overlay.rs) 通过 OpenXR 原生 `XrCompositionLayerQuad` 自绘固定 **1.50 m** 景深的黄色 `+` 靶环彻底消除了这一问题。
 5. **3D 座舱开关吸附的高速飞行 1 帧位置滞后（`prev_pos/prev_att` 对齐）**
    * 在 DCS 的 `onSimulationFrame` 回调中，`Export.LoGetSelfData()`（飞机世界坐标/姿态）往往领先于 `Export.LoGetCameraPosition()`（当帧渲染相机）约 1 帧。在 200 m/s（~720 km/h）巡航时，1 帧（~11 ms）就会产生约 2 米的世界坐标差，直接拿同帧数据投影会导致座舱开关全部偏出视野。
    * [dcs_hook/pico-dcs-gaze-cockpit.lua](dcs_hook/pico-dcs-gaze-cockpit.lua) 缓存上一帧飞机姿态并自动与当前帧相机配对（通过相机到座舱原点的距离验证配对是否生效），从而在任意飞行速度下保持 3D 座舱开关精准贴合。
@@ -183,14 +190,18 @@ pico-dcs-gaze/
 ├── ui/                                          # 基于 longbridge/gpui-kit 的原生桌面 UI + 90 Hz Rust 引擎
 │   ├── Cargo.toml
 │   ├── Cargo.lock
+│   ├── build.rs                                 # Windows 图标资源（整数 ID 1）与版本信息嵌入
+│   ├── assets/                                  # 多分辨率 app.ico 与标题栏图标 app-icon.png
 │   └── src/
 │       ├── main.rs                              # GPUI-Kit 窗口入口（TitleBar 窗口选项与主题初始化）
 │       ├── app_view.rs                          # 三标签页仪表盘 UI（总览与快捷键 / 3D座舱吸附 / 稳像与高级）
-│       ├── engine.rs                            # 90 Hz 后台引擎线程（OpenXR UDP + DCS 座舱 UDP + 热键状态机）
+│       ├── engine.rs                            # 90 Hz 后台引擎线程（OpenXR UDP v2 + DCS 座舱 UDP + 状态机）
+│       ├── vr_overlay.rs                        # 无锁共享内存 VR Quad Overlay 渲染器（1.5 m 靶环 + HUD 提示）
+│       ├── menu_plane.rs                        # 主菜单 LOCAL 空间 3D 平面透视射线求交（转头防回弹）
 │       ├── input_bind.rs                        # 键鼠与 DirectInput8 128 键外设独立录制（含常按拨片基线屏蔽）
 │       ├── cockpit_snap.rs                      # 3D 座舱开关投影与角度迟滞吸附
-│       ├── gaze_filter.rs                       # 四级稳像管线与五点直校求解器
-│       ├── config.rs                            # 与 Python 共用的 config.json 读写与快捷键绑定配置
+│       ├── gaze_filter.rs                       # 四级稳像管线与座舱/菜单双五点直校求解器
+│       ├── config.rs                            # 与 Python 共用的 config.json 读写与快捷键/菜单配置
 │       └── win32.rs                             # Win32 高 DPI 光标注入、全局热键与 DCS Hook 安装/卸载
 ├── dcs_hook/
 │   ├── pico-dcs-gaze-cockpit.lua                # 独立 DCS GameGUI Hook（1 帧对齐机位/相机 UDP 29778）

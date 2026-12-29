@@ -12,6 +12,7 @@ pub struct EyeSample {
     pub pitch_deg: f32,
     pub half_tan_x: f32,
     pub half_tan_y: f32,
+    pub head_quat: Option<[f32; 4]>,
     pub valid: bool,
 }
 
@@ -187,9 +188,29 @@ impl GazeStabilizer {
         sample: &EyeSample,
         external_freeze: bool,
     ) -> StabilizedGaze {
-        let t = sample.timestamp_s;
         let (mapped_u, mapped_v) = Self::map_raw_to_uv(cfg, sample.raw_x, sample.raw_y);
+        let m = cfg.edge_margin.clamp(0.0, 0.2);
+        self.update_uv(
+            cfg,
+            mapped_u,
+            mapped_v,
+            sample.timestamp_s,
+            sample.blink_max,
+            external_freeze,
+            m,
+        )
+    }
 
+    pub fn update_uv(
+        &mut self,
+        cfg: &AppConfig,
+        mapped_u: f32,
+        mapped_v: f32,
+        t: f64,
+        blink_max: f32,
+        external_freeze: bool,
+        edge_margin: f32,
+    ) -> StabilizedGaze {
         if external_freeze {
             return StabilizedGaze {
                 u: self.last_out_uv.0,
@@ -202,14 +223,14 @@ impl GazeStabilizer {
 
         // Stage 1: Blink freeze with pre-blink lookback
         if !self.blinking {
-            if sample.blink_max >= cfg.blink_close_threshold {
+            if blink_max >= cfg.blink_close_threshold {
                 self.blinking = true;
                 self.frozen_uv = self.lookup_pre_blink_uv(cfg, t);
                 self.fx.reset(self.frozen_uv.0, Some(t));
                 self.fy.reset(self.frozen_uv.1, Some(t));
                 self.last_out_uv = self.frozen_uv;
             }
-        } else if sample.blink_max <= cfg.blink_open_threshold {
+        } else if blink_max <= cfg.blink_open_threshold {
             self.blinking = false;
             self.blink_hold_until = t + (cfg.blink_post_hold_ms as f64 / 1000.0);
         }
@@ -285,7 +306,7 @@ impl GazeStabilizer {
             (fu, fv)
         };
 
-        let m = cfg.edge_margin.clamp(0.0, 0.2);
+        let m = edge_margin.clamp(0.0, 0.2);
         let out_u = out_u.clamp(m, 1.0 - m);
         let out_v = out_v.clamp(m, 1.0 - m);
         self.last_out_uv = (out_u, out_v);
@@ -306,6 +327,14 @@ pub const CALIB_POINTS: [(&str, &str, f32, f32); 5] = [
     ("right", "右侧 Right", 0.63, 0.50),
     ("up", "上方 Up", 0.50, 0.39),
     ("down", "下方 Down", 0.50, 0.61),
+];
+
+pub const MENU_CALIB_POINTS: [(&str, &str, f32, f32); 5] = [
+    ("center", "菜单中心 Center", 0.50, 0.50),
+    ("left", "菜单左侧 Left", 0.26, 0.50),
+    ("right", "菜单右侧 Right", 0.74, 0.50),
+    ("up", "菜单上方 Up", 0.50, 0.28),
+    ("down", "菜单下方 Down", 0.50, 0.72),
 ];
 
 #[derive(Debug, Clone)]
@@ -333,7 +362,10 @@ fn median(values: &mut [f32]) -> f32 {
     }
 }
 
-pub fn solve_five_point_calibration(samples: &[(f32, f32); 5]) -> Result<SolvedCalibration, String> {
+pub fn solve_five_point_calibration_with_points(
+    samples: &[(f32, f32); 5],
+    points: &[(&str, &str, f32, f32); 5],
+) -> Result<SolvedCalibration, String> {
     let (cx, cy) = samples[0];
     let (lx, _) = samples[1];
     let (rx, _) = samples[2];
@@ -359,10 +391,10 @@ pub fn solve_five_point_calibration(samples: &[(f32, f32); 5]) -> Result<SolvedC
     let du = ((cy - uy) * sy).max(0.015);
     let dd = ((dy - cy) * sy).max(0.015);
 
-    let span_l = (CALIB_POINTS[0].2 - CALIB_POINTS[1].2).abs();
-    let span_r = (CALIB_POINTS[2].2 - CALIB_POINTS[0].2).abs();
-    let span_u = (CALIB_POINTS[0].3 - CALIB_POINTS[3].3).abs();
-    let span_d = (CALIB_POINTS[4].3 - CALIB_POINTS[0].3).abs();
+    let span_l = (points[0].2 - points[1].2).abs();
+    let span_r = (points[2].2 - points[0].2).abs();
+    let span_u = (points[0].3 - points[3].3).abs();
+    let span_d = (points[4].3 - points[0].3).abs();
 
     Ok(SolvedCalibration {
         zero_x: (cx * 100000.0).round() / 100000.0,
@@ -376,8 +408,14 @@ pub fn solve_five_point_calibration(samples: &[(f32, f32); 5]) -> Result<SolvedC
     })
 }
 
+#[cfg(test)]
+pub fn solve_five_point_calibration(samples: &[(f32, f32); 5]) -> Result<SolvedCalibration, String> {
+    solve_five_point_calibration_with_points(samples, &CALIB_POINTS)
+}
+
 pub struct FivePointCalibrator {
     pub active: bool,
+    pub menu_mode: bool,
     pub step_idx: usize,
     step_start_t: f64,
     capture_beeped: bool,
@@ -411,6 +449,7 @@ impl FivePointCalibrator {
     pub fn new() -> Self {
         Self {
             active: false,
+            menu_mode: false,
             step_idx: 0,
             step_start_t: 0.0,
             capture_beeped: false,
@@ -420,15 +459,29 @@ impl FivePointCalibrator {
         }
     }
 
-    pub fn start(&mut self, now: f64) -> String {
+    fn active_points(&self) -> &'static [(&'static str, &'static str, f32, f32); 5] {
+        if self.menu_mode {
+            &MENU_CALIB_POINTS
+        } else {
+            &CALIB_POINTS
+        }
+    }
+
+    pub fn start(&mut self, now: f64, menu_mode: bool) -> String {
         self.active = true;
+        self.menu_mode = menu_mode;
         self.step_idx = 0;
         self.step_start_t = now;
         self.capture_beeped = false;
         self.buf_x.clear();
         self.buf_y.clear();
         self.results = [(0.0, 0.0); 5];
-        format!("[CALIB 1/5] 请盯住 DCS '+' 准星 -> {}", CALIB_POINTS[0].1)
+        let first = self.active_points()[0].1;
+        if menu_mode {
+            format!("[MENU CALIB 1/5] 请盯住菜单 '+' 光标 -> {first}")
+        } else {
+            format!("[CALIB 1/5] 请盯住 '+' 准星 -> {first}")
+        }
     }
 
     pub fn cancel(&mut self) {
@@ -436,18 +489,52 @@ impl FivePointCalibrator {
     }
 
     pub fn current_label(&self) -> String {
-        if !self.active || self.step_idx >= CALIB_POINTS.len() {
+        let pts = self.active_points();
+        if !self.active || self.step_idx >= pts.len() {
             return String::new();
         }
         format!(
-            "校准 {}/5 · 盯住 {}",
+            "{} {}/5 · 盯住 {}",
+            if self.menu_mode { "菜单校准" } else { "校准" },
             self.step_idx + 1,
-            CALIB_POINTS[self.step_idx].1
+            pts[self.step_idx].1
         )
     }
 
-    pub fn update(&mut self, now: f64, sample: &EyeSample, cfg: &AppConfig) -> CalibStepOutcome {
-        let (_, _, u, v) = CALIB_POINTS[self.step_idx];
+    pub fn current_tag(&self) -> &'static str {
+        match self.step_idx {
+            0 => "CENTER",
+            1 => "LEFT",
+            2 => "RIGHT",
+            3 => "UP",
+            4 => "DOWN",
+            _ => "CENTER",
+        }
+    }
+
+    pub fn phase_progress(&self, now: f64) -> (bool, f32) {
+        if !self.active {
+            return (false, 0.0);
+        }
+        let elapsed = (now - self.step_start_t).max(0.0);
+        if elapsed < Self::SETTLE_SEC {
+            (false, (elapsed / Self::SETTLE_SEC) as f32)
+        } else {
+            let p = ((elapsed - Self::SETTLE_SEC) / Self::CAPTURE_SEC).clamp(0.0, 1.0) as f32;
+            (true, p)
+        }
+    }
+
+    pub fn update_xy(
+        &mut self,
+        now: f64,
+        sample_x: f32,
+        sample_y: f32,
+        blink_max: f32,
+        cfg: &AppConfig,
+    ) -> CalibStepOutcome {
+        let pts = *self.active_points();
+        let (_, _, u, v) = pts[self.step_idx];
         let elapsed = now - self.step_start_t;
         let keepalive_px = if ((elapsed / 0.35) as i32) % 2 == 1 { 1 } else { 0 };
         let mut beep_hz = None;
@@ -457,9 +544,9 @@ impl FivePointCalibrator {
                 self.capture_beeped = true;
                 beep_hz = Some((980, 45));
             }
-            if sample.blink_max < cfg.blink_close_threshold {
-                self.buf_x.push(sample.raw_x);
-                self.buf_y.push(sample.raw_y);
+            if blink_max < cfg.blink_close_threshold {
+                self.buf_x.push(sample_x);
+                self.buf_y.push(sample_y);
             }
         }
 
@@ -481,9 +568,9 @@ impl FivePointCalibrator {
             self.results[self.step_idx] = (mx, my);
             self.step_idx += 1;
 
-            if self.step_idx >= CALIB_POINTS.len() {
+            if self.step_idx >= pts.len() {
                 self.active = false;
-                return match solve_five_point_calibration(&self.results) {
+                return match solve_five_point_calibration_with_points(&self.results, &pts) {
                     Ok(solved) => CalibStepOutcome::Completed(solved),
                     Err(e) => CalibStepOutcome::Failed(e),
                 };
@@ -493,14 +580,15 @@ impl FivePointCalibrator {
             self.capture_beeped = false;
             self.buf_x.clear();
             self.buf_y.clear();
-            let (_, next_label, nu, nv) = CALIB_POINTS[self.step_idx];
+            let (_, next_label, nu, nv) = pts[self.step_idx];
             return CalibStepOutcome::Running {
                 u: nu,
                 v: nv,
                 keepalive_px: 0,
                 beep_hz: Some((660, 85)),
                 prompt: Some(format!(
-                    "[CALIB {}/5] 请盯住 DCS '+' 准星 -> {next_label}",
+                    "[{} {}/5] 请盯住 '+' 准星 -> {next_label}",
+                    if self.menu_mode { "MENU CALIB" } else { "CALIB" },
                     self.step_idx + 1
                 )),
             };
@@ -513,6 +601,10 @@ impl FivePointCalibrator {
             beep_hz,
             prompt: None,
         }
+    }
+
+    pub fn update(&mut self, now: f64, sample: &EyeSample, cfg: &AppConfig) -> CalibStepOutcome {
+        self.update_xy(now, sample.raw_x, sample.raw_y, sample.blink_max, cfg)
     }
 }
 

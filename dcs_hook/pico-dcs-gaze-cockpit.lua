@@ -43,6 +43,7 @@ udp:setpeername("127.0.0.1", 29778)
 local callbacks = {}
 local in_cockpit = false
 local seq = 0
+local last_noexport_ping = -10.0
 
 local prev_aircraft = nil
 local prev_model_time = nil
@@ -93,20 +94,31 @@ local function ownship_export_allowed()
     return ok and allowed == true
 end
 
+local function maybe_ping_noexport()
+    local now = (DCS and type(DCS.getRealTime) == "function") and DCS.getRealTime() or nil
+    if not now or (now - last_noexport_ping) >= 0.45 then
+        last_noexport_ping = now or (last_noexport_ping + 0.5)
+        send_state("COCKPIT_NOEXPORT")
+    end
+end
+
 function callbacks.onSimulationFrame()
     if not in_cockpit then
         return
     end
     if not Export or type(Export.LoGetSelfData) ~= "function" or type(Export.LoGetCameraPosition) ~= "function" then
+        maybe_ping_noexport()
         return
     end
     if not ownship_export_allowed() then
+        maybe_ping_noexport()
         return
     end
 
     local ok_own, ownship = pcall(Export.LoGetSelfData)
     if not ok_own or type(ownship) ~= "table" or type(ownship.Name) ~= "string" or #ownship.Name == 0 then
         reset_pair()
+        maybe_ping_noexport()
         return
     end
     local ok_cam, cam = pcall(Export.LoGetCameraPosition)
@@ -192,6 +204,7 @@ function callbacks.onSimulationStart()
         end
     end
     in_cockpit = true
+    send_state("COCKPIT")
 end
 
 function callbacks.onSimulationPause()
@@ -203,6 +216,7 @@ end
 function callbacks.onSimulationResume()
     reset_pair()
     in_cockpit = true
+    send_state("COCKPIT")
 end
 
 function callbacks.onSimulationStop()

@@ -13,8 +13,8 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput, VK_CONTROL, VK_L, VK_LBUTTON, VK_M,
-    VK_MBUTTON, VK_R, VK_RBUTTON, VK_S, VK_SHIFT,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput, VK_CLEAR, VK_CONTROL, VK_L, VK_LBUTTON, VK_M,
+    VK_MBUTTON, VK_NUMPAD5, VK_R, VK_RBUTTON, VK_S, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId,
@@ -62,6 +62,10 @@ pub fn is_key_down(vk: u16) -> bool {
 
 pub fn is_mouse_button_held() -> bool {
     is_key_down(VK_LBUTTON) || is_key_down(VK_RBUTTON) || is_key_down(VK_MBUTTON)
+}
+
+pub fn is_vr_recenter_key_down() -> bool {
+    is_key_down(VK_NUMPAD5) || is_key_down(VK_CLEAR)
 }
 
 pub fn get_primary_monitor_rect() -> WindowRect {

@@ -114,6 +114,17 @@ pub struct AppConfig {
     pub injection_mode: String,
     pub only_when_dcs_focused: bool,
     pub audio_feedback: bool,
+    pub vr_overlay_enabled: bool,
+    pub vr_overlay_calib_target: bool,
+
+    // Stage 6: 3D flat-plane menu projection (LOCAL head + eye ray-plane intersection)
+    pub menu_plane_enabled: bool,
+    pub menu_zero_x: f32,
+    pub menu_zero_y: f32,
+    pub menu_scale_left: f32,
+    pub menu_scale_right: f32,
+    pub menu_scale_up: f32,
+    pub menu_scale_down: f32,
 }
 
 impl Default for AppConfig {
@@ -167,6 +178,16 @@ impl Default for AppConfig {
             injection_mode: "sendinput".to_string(),
             only_when_dcs_focused: true,
             audio_feedback: true,
+            vr_overlay_enabled: true,
+            vr_overlay_calib_target: true,
+
+            menu_plane_enabled: true,
+            menu_zero_x: 0.0,
+            menu_zero_y: 0.0,
+            menu_scale_left: 0.62,
+            menu_scale_right: 0.62,
+            menu_scale_up: 0.82,
+            menu_scale_down: 0.82,
         }
     }
 }
