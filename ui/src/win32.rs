@@ -13,7 +13,7 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput, VK_C, VK_CONTROL, VK_L, VK_LBUTTON, VK_M,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput, VK_CONTROL, VK_L, VK_LBUTTON, VK_M,
     VK_MBUTTON, VK_R, VK_RBUTTON, VK_S, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -165,7 +165,6 @@ pub fn move_cursor(px: i32, py: i32, mode: &str) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyEvent {
-    StartCalibrate,
     Recenter,
     ToggleLock,
     ToggleSnap,
@@ -174,14 +173,13 @@ pub enum HotkeyEvent {
 
 #[derive(Default)]
 pub struct HotkeyTracker {
-    prev: [bool; 5],
+    prev: [bool; 4],
 }
 
 impl HotkeyTracker {
     pub fn poll(&mut self) -> Vec<HotkeyEvent> {
         let combo = is_key_down(VK_CONTROL) && is_key_down(VK_SHIFT);
         let keys = [
-            (VK_C, HotkeyEvent::StartCalibrate),
             (VK_R, HotkeyEvent::Recenter),
             (VK_L, HotkeyEvent::ToggleLock),
             (VK_S, HotkeyEvent::ToggleSnap),

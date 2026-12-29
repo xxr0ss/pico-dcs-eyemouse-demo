@@ -1,6 +1,6 @@
 use crate::config::AppConfig;
 use crate::engine::{EngineCommand, SharedState, TelemetrySnapshot};
-use crate::input_bind::RecordTarget;
+use crate::input_bind::{BindAction, RecordSlot, RecordTarget};
 use crate::win32::{install_dcs_hook, uninstall_dcs_hook};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -8,6 +8,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::theme::{ActiveTheme as _, Theme, ThemeMode};
 use gpui_kit::component::{IconName, Sizable as _, TitleBar, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::time::Duration;
 
@@ -296,11 +297,118 @@ impl EyeMouseApp {
             .child(self.stat_tile("目标窗口", win_val, cx))
     }
 
+    fn render_binding_row(
+        &mut self,
+        id_prefix: &'static str,
+        slot: RecordSlot,
+        kind_label: &'static str,
+        binding_label: String,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_rec = self.snapshot.recording_slot == Some(slot);
+        let rec_btn_label = match slot.target {
+            RecordTarget::Keyboard => "录制键鼠",
+            RecordTarget::Joystick => "录制外设",
+        };
+
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .px_3()
+            .py_2()
+            .gap_1()
+            .rounded_lg()
+            .bg(cx.theme().background)
+            .border_1()
+            .border_color(if is_rec {
+                Hsla::from(rgb(0x38bdf8))
+            } else {
+                cx.theme().border
+            })
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(kind_label),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(cx.theme().secondary)
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(binding_label),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1p5()
+                            .child(if is_rec {
+                                Button::new((id_prefix, 0usize))
+                                    .danger()
+                                    .xsmall()
+                                    .label("取消")
+                                    .on_click(cx.listener(|view, _, _, _| {
+                                        view.send_cmd(EngineCommand::CancelRecord);
+                                    }))
+                            } else {
+                                Button::new((id_prefix, 1usize))
+                                    .primary()
+                                    .xsmall()
+                                    .label(rec_btn_label)
+                                    .on_click(cx.listener(move |view, _, _, _| {
+                                        view.send_cmd(EngineCommand::StartRecord(slot));
+                                    }))
+                            })
+                            .child(
+                                Button::new((id_prefix, 2usize))
+                                    .outline()
+                                    .xsmall()
+                                    .label("清除")
+                                    .on_click(cx.listener(move |view, _, _, _| {
+                                        view.send_cmd(EngineCommand::ClearBinding(slot));
+                                    })),
+                            ),
+                    ),
+            )
+            .when(is_rec, |this| {
+                this.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(Hsla::from(rgb(0x38bdf8)))
+                        .child(self.snapshot.recording_hint.clone()),
+                )
+            })
+    }
+
     fn render_hotkey_bindings_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let rec_key = self.snapshot.recording_target == Some(RecordTarget::Keyboard);
-        let rec_joy = self.snapshot.recording_target == Some(RecordTarget::Joystick);
-        let key_label = self.config.toggle_key_binding.display_label();
-        let joy_label = self.config.toggle_joy_binding.display_label();
+        let toggle_key_label = self.config.toggle_key_binding.display_label();
+        let toggle_joy_label = self.config.toggle_joy_binding.display_label();
+        let calib_key_label = self.config.calib_key_binding.display_label();
+        let calib_joy_label = self.config.calib_joy_binding.display_label();
         let joy_devices = if self.snapshot.joystick_names.is_empty() {
             "未检测到摇杆/油门设备".to_string()
         } else {
@@ -310,243 +418,124 @@ impl EyeMouseApp {
         v_flex()
             .w_full()
             .min_w_0()
-            .p_4()
-            .gap_3()
+            .p_3p5()
+            .gap_2p5()
             .rounded_xl()
             .bg(cx.theme().secondary)
             .border_1()
             .border_color(cx.theme().border)
             .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("快捷键与外设绑定"),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("键鼠与摇杆/油门独立录制、同时生效；录制外设自动屏蔽常按拨片开关。"),
+                            ),
+                    )
+                    .child(
+                        div().flex_shrink_0().child(
+                            Button::new("btn-refresh-joy")
+                                .ghost()
+                                .xsmall()
+                                .label("刷新外设")
+                                .on_click(cx.listener(|view, _, _, _| {
+                                    view.send_cmd(EngineCommand::RefreshJoysticks);
+                                })),
+                        ),
+                    ),
+            )
+            // Group 1: Toggle ON/OFF
+            .child(
                 v_flex()
                     .w_full()
                     .min_w_0()
-                    .gap_0p5()
+                    .gap_1p5()
                     .child(
                         div()
-                            .text_sm()
+                            .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("一键启用 / 关闭快捷键"),
+                            .child("一键启用 / 暂停"),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("键鼠与摇杆/油门独立绑定、同时生效；按一下切换启用/暂停，录制外设时自动屏蔽常按拨片开关。"),
-                    ),
+                    .child(self.render_binding_row(
+                        "bind-toggle-key",
+                        RecordSlot {
+                            action: BindAction::Toggle,
+                            target: RecordTarget::Keyboard,
+                        },
+                        "键鼠",
+                        toggle_key_label,
+                        cx,
+                    ))
+                    .child(self.render_binding_row(
+                        "bind-toggle-joy",
+                        RecordSlot {
+                            action: BindAction::Toggle,
+                            target: RecordTarget::Joystick,
+                        },
+                        "外设",
+                        toggle_joy_label,
+                        cx,
+                    )),
             )
-            // Row 1: Keyboard / Mouse side button
+            // Group 2: 5-Point Calibration
             .child(
                 v_flex()
                     .w_full()
                     .min_w_0()
-                    .p_3()
                     .gap_1p5()
-                    .rounded_lg()
-                    .bg(cx.theme().background)
-                    .border_1()
-                    .border_color(if rec_key {
-                        Hsla::from(rgb(0x38bdf8))
-                    } else {
-                        cx.theme().border
-                    })
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("键鼠快捷键"),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_md()
-                                            .bg(cx.theme().secondary)
-                                            .border_1()
-                                            .border_color(cx.theme().border)
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(key_label),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(if rec_key {
-                                        Button::new("btn-rec-key-cancel")
-                                            .danger()
-                                            .xsmall()
-                                            .label("取消")
-                                            .on_click(cx.listener(|view, _, _, _| {
-                                                view.send_cmd(EngineCommand::CancelRecord);
-                                            }))
-                                    } else {
-                                        Button::new("btn-rec-key")
-                                            .primary()
-                                            .xsmall()
-                                            .label("录制键鼠")
-                                            .on_click(cx.listener(|view, _, _, _| {
-                                                view.send_cmd(EngineCommand::StartRecord(
-                                                    RecordTarget::Keyboard,
-                                                ));
-                                            }))
-                                    })
-                                    .child(
-                                        Button::new("btn-clear-key")
-                                            .outline()
-                                            .xsmall()
-                                            .label("清除")
-                                            .on_click(cx.listener(|view, _, _, _| {
-                                                view.send_cmd(EngineCommand::ClearKeyBinding);
-                                            })),
-                                    ),
-                            ),
-                    )
                     .child(
                         div()
-                            .w_full()
-                            .min_w_0()
                             .text_xs()
-                            .text_color(if rec_key {
-                                Hsla::from(rgb(0x38bdf8))
-                            } else {
-                                cx.theme().muted_foreground
-                            })
-                            .child(if rec_key {
-                                self.snapshot.recording_hint.clone()
-                            } else {
-                                "支持键盘单键（如 ScrollLock / F9 / Num0）、组合键、鼠标中键/侧键"
-                                    .to_string()
-                            }),
-                    ),
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("5 点自动校准"),
+                    )
+                    .child(self.render_binding_row(
+                        "bind-calib-key",
+                        RecordSlot {
+                            action: BindAction::Calibrate,
+                            target: RecordTarget::Keyboard,
+                        },
+                        "键鼠",
+                        calib_key_label,
+                        cx,
+                    ))
+                    .child(self.render_binding_row(
+                        "bind-calib-joy",
+                        RecordSlot {
+                            action: BindAction::Calibrate,
+                            target: RecordTarget::Joystick,
+                        },
+                        "外设",
+                        calib_joy_label,
+                        cx,
+                    )),
             )
-            // Row 2: HOTAS / DirectInput Joystick button
             .child(
-                v_flex()
+                div()
                     .w_full()
                     .min_w_0()
-                    .p_3()
-                    .gap_1p5()
-                    .rounded_lg()
-                    .bg(cx.theme().background)
-                    .border_1()
-                    .border_color(if rec_joy {
-                        Hsla::from(rgb(0x38bdf8))
-                    } else {
-                        cx.theme().border
-                    })
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("外设摇杆 / 油门按键"),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_md()
-                                            .bg(cx.theme().secondary)
-                                            .border_1()
-                                            .border_color(cx.theme().border)
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(joy_label),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(if rec_joy {
-                                        Button::new("btn-rec-joy-cancel")
-                                            .danger()
-                                            .xsmall()
-                                            .label("取消")
-                                            .on_click(cx.listener(|view, _, _, _| {
-                                                view.send_cmd(EngineCommand::CancelRecord);
-                                            }))
-                                    } else {
-                                        Button::new("btn-rec-joy")
-                                            .primary()
-                                            .xsmall()
-                                            .label("录制外设")
-                                            .on_click(cx.listener(|view, _, _, _| {
-                                                view.send_cmd(EngineCommand::StartRecord(
-                                                    RecordTarget::Joystick,
-                                                ));
-                                            }))
-                                    })
-                                    .child(
-                                        Button::new("btn-clear-joy")
-                                            .outline()
-                                            .xsmall()
-                                            .label("清除")
-                                            .on_click(cx.listener(|view, _, _, _| {
-                                                view.send_cmd(EngineCommand::ClearJoyBinding);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("btn-refresh-joy")
-                                            .ghost()
-                                            .xsmall()
-                                            .label("刷新")
-                                            .on_click(cx.listener(|view, _, _, _| {
-                                                view.send_cmd(EngineCommand::RefreshJoysticks);
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(if rec_joy {
-                                Hsla::from(rgb(0x38bdf8))
-                            } else {
-                                cx.theme().muted_foreground
-                            })
-                            .child(if rec_joy {
-                                self.snapshot.recording_hint.clone()
-                            } else {
-                                format!("DirectInput 128 键后台监听 · {joy_devices}")
-                            }),
-                    ),
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("DirectInput 128 键已识别：{joy_devices}")),
             )
     }
 
@@ -554,8 +543,8 @@ impl EyeMouseApp {
         v_flex()
             .w_full()
             .min_w_0()
-            .p_4()
-            .gap_2p5()
+            .p_3p5()
+            .gap_2()
             .rounded_xl()
             .bg(cx.theme().secondary)
             .border_1()
@@ -593,7 +582,7 @@ impl EyeMouseApp {
                     .min_w_0()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("进座舱按 Ctrl+Shift+C，跟着 DCS '+' 准星看 5 个点（10 秒），中心与四角一步拉齐。"),
+                    .child("进座舱触发校准快捷键，跟着 DCS '+' 准星看 5 个点（10 秒），中心与四角一步拉齐。"),
             )
             .child(
                 h_flex()
@@ -1092,7 +1081,7 @@ impl EyeMouseApp {
                     .flex_shrink_0()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("Ctrl+Shift+C 校准 · R 归零 · S 3D"),
+                    .child("Ctrl+Shift+R 归零 · L 防抖 · S 3D"),
             )
     }
 

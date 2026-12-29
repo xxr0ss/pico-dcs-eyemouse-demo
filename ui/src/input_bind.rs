@@ -360,18 +360,39 @@ fn detect_joystick_rising_edge(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindAction {
+    Toggle,
+    Calibrate,
+}
+
+impl BindAction {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Toggle => "启停",
+            Self::Calibrate => "校准",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordTarget {
     Keyboard,
     Joystick,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordSlot {
+    pub action: BindAction,
+    pub target: RecordTarget,
+}
+
 enum RecordPhase {
     Settling {
-        target: RecordTarget,
+        slot: RecordSlot,
         started_at: Instant,
     },
     Listening {
-        target: RecordTarget,
+        slot: RecordSlot,
         started_at: Instant,
         prev_kb: [bool; 256],
         prev_joy: Vec<[bool; MAX_JOY_BUTTONS]>,
@@ -381,33 +402,84 @@ enum RecordPhase {
 
 pub enum RecordOutcome {
     Pending(String),
-    Captured(RecordTarget, HotkeyBinding),
+    Captured(RecordSlot, HotkeyBinding),
     Cancelled(&'static str),
 }
 
-pub struct BindingController {
+#[derive(Default)]
+struct PairEdgeState {
     prev_key_down: bool,
     prev_joy_down: bool,
-    suppress_until: Option<Instant>,
-    recording: Option<RecordPhase>,
 }
 
-impl Default for BindingController {
-    fn default() -> Self {
-        Self {
-            prev_key_down: false,
-            prev_joy_down: false,
-            suppress_until: None,
-            recording: None,
+impl PairEdgeState {
+    fn poll(
+        &mut self,
+        key_binding: &HotkeyBinding,
+        joy_binding: &HotkeyBinding,
+        dinput: &DirectInputManager,
+        suppressed: bool,
+    ) -> Option<String> {
+        let key_down = match key_binding {
+            HotkeyBinding::Keyboard {
+                vk,
+                ctrl,
+                alt,
+                shift,
+                ..
+            } => {
+                is_key_down(*vk)
+                    && is_key_down(VK_CONTROL) == *ctrl
+                    && is_key_down(VK_MENU) == *alt
+                    && is_key_down(VK_SHIFT) == *shift
+            }
+            _ => false,
+        };
+        let joy_down = match joy_binding {
+            HotkeyBinding::Joystick {
+                device_guid,
+                button,
+                ..
+            } => dinput.is_button_down(device_guid, *button),
+            _ => false,
+        };
+
+        let key_edge = !self.prev_key_down && key_down;
+        let joy_edge = !self.prev_joy_down && joy_down;
+        self.prev_key_down = key_down;
+        self.prev_joy_down = joy_down;
+
+        if suppressed {
+            return None;
+        }
+        if key_edge {
+            Some(key_binding.display_label())
+        } else if joy_edge {
+            Some(joy_binding.display_label())
+        } else {
+            None
         }
     }
 }
 
+pub struct BindingTriggers {
+    pub toggle: Option<String>,
+    pub calibrate: Option<String>,
+}
+
+#[derive(Default)]
+pub struct BindingController {
+    toggle_edge: PairEdgeState,
+    calib_edge: PairEdgeState,
+    suppress_until: Option<Instant>,
+    recording: Option<RecordPhase>,
+}
+
 impl BindingController {
-    pub fn recording_target(&self) -> Option<RecordTarget> {
+    pub fn recording_slot(&self) -> Option<RecordSlot> {
         match &self.recording {
-            Some(RecordPhase::Settling { target, .. })
-            | Some(RecordPhase::Listening { target, .. }) => Some(*target),
+            Some(RecordPhase::Settling { slot, .. })
+            | Some(RecordPhase::Listening { slot, .. }) => Some(*slot),
             None => None,
         }
     }
@@ -416,13 +488,13 @@ impl BindingController {
         self.recording.is_some()
     }
 
-    pub fn start_recording(&mut self, target: RecordTarget, dinput: &mut DirectInputManager) {
-        if target == RecordTarget::Joystick {
+    pub fn start_recording(&mut self, slot: RecordSlot, dinput: &mut DirectInputManager) {
+        if slot.target == RecordTarget::Joystick {
             dinput.refresh_devices();
             dinput.poll();
         }
         self.recording = Some(RecordPhase::Settling {
-            target,
+            slot,
             started_at: Instant::now(),
         });
     }
@@ -431,24 +503,36 @@ impl BindingController {
         self.recording = None;
     }
 
+    fn mark_captured_edge(&mut self, slot: RecordSlot) {
+        let pair = match slot.action {
+            BindAction::Toggle => &mut self.toggle_edge,
+            BindAction::Calibrate => &mut self.calib_edge,
+        };
+        match slot.target {
+            RecordTarget::Keyboard => pair.prev_key_down = true,
+            RecordTarget::Joystick => pair.prev_joy_down = true,
+        }
+        self.suppress_until = Some(Instant::now() + Duration::from_millis(350));
+    }
+
     pub fn poll_recording(&mut self, dinput: &DirectInputManager) -> Option<RecordOutcome> {
         let phase = self.recording.as_mut()?;
         match phase {
-            RecordPhase::Settling { target, started_at } => {
-                let target = *target;
+            RecordPhase::Settling { slot, started_at } => {
+                let slot = *slot;
                 if started_at.elapsed() < Duration::from_millis(150) {
                     return Some(RecordOutcome::Pending("正在准备录制...".to_string()));
                 }
                 let prev_kb = snapshot_keyboard();
                 let mut prev_joy = Vec::with_capacity(dinput.devices.len());
                 let mut masked_switches = 0usize;
-                if target == RecordTarget::Joystick {
+                if slot.target == RecordTarget::Joystick {
                     for dev in &dinput.devices {
                         masked_switches += dev.buttons.iter().filter(|&&b| b).count();
                         prev_joy.push(dev.buttons);
                     }
                 }
-                let hint = match target {
+                let hint = match slot.target {
                     RecordTarget::Keyboard => {
                         "请按下键盘单键、组合键或鼠标中/侧键（Esc 取消）".to_string()
                     }
@@ -465,7 +549,7 @@ impl BindingController {
                     }
                 };
                 self.recording = Some(RecordPhase::Listening {
-                    target,
+                    slot,
                     started_at: Instant::now(),
                     prev_kb,
                     prev_joy,
@@ -474,13 +558,13 @@ impl BindingController {
                 Some(RecordOutcome::Pending(hint))
             }
             RecordPhase::Listening {
-                target,
+                slot,
                 started_at,
                 prev_kb,
                 prev_joy,
                 masked_switches,
             } => {
-                let target = *target;
+                let slot = *slot;
                 if started_at.elapsed() >= Duration::from_secs(10) {
                     self.recording = None;
                     return Some(RecordOutcome::Cancelled("录制超时，已取消"));
@@ -494,7 +578,7 @@ impl BindingController {
                     return Some(RecordOutcome::Cancelled("已按 Esc 取消录制"));
                 }
 
-                match target {
+                match slot.target {
                     RecordTarget::Keyboard => {
                         let mut kb_hit: Option<u16> = None;
                         for vk in 1u16..=254u16 {
@@ -516,10 +600,9 @@ impl BindingController {
                             let shift = is_key_down(VK_SHIFT);
                             let label = format_keyboard_label(vk, ctrl, alt, shift);
                             self.recording = None;
-                            self.prev_key_down = true;
-                            self.suppress_until = Some(Instant::now() + Duration::from_millis(350));
+                            self.mark_captured_edge(slot);
                             return Some(RecordOutcome::Captured(
-                                RecordTarget::Keyboard,
+                                slot,
                                 HotkeyBinding::Keyboard {
                                     vk,
                                     ctrl,
@@ -552,13 +635,8 @@ impl BindingController {
                                     label,
                                 };
                                 self.recording = None;
-                                self.prev_joy_down = true;
-                                self.suppress_until =
-                                    Some(Instant::now() + Duration::from_millis(350));
-                                return Some(RecordOutcome::Captured(
-                                    RecordTarget::Joystick,
-                                    binding,
-                                ));
+                                self.mark_captured_edge(slot);
+                                return Some(RecordOutcome::Captured(slot, binding));
                             }
                         }
                         let remain = 10u64.saturating_sub(started_at.elapsed().as_secs());
@@ -579,59 +657,38 @@ impl BindingController {
         }
     }
 
-    /// Returns the triggered binding's label on a clean rising edge from EITHER
-    /// the keyboard/mouse binding OR the HOTAS joystick binding.
-    pub fn poll_toggle(
+    /// Polls both Toggle and Calibrate bindings (keyboard/mouse + HOTAS) for rising edges.
+    pub fn poll_bindings(
         &mut self,
-        key_binding: &HotkeyBinding,
-        joy_binding: &HotkeyBinding,
+        toggle_key: &HotkeyBinding,
+        toggle_joy: &HotkeyBinding,
+        calib_key: &HotkeyBinding,
+        calib_joy: &HotkeyBinding,
         dinput: &DirectInputManager,
-    ) -> Option<String> {
+    ) -> BindingTriggers {
         if self.recording.is_some() {
-            return None;
-        }
-        let key_down = match key_binding {
-            HotkeyBinding::Keyboard {
-                vk,
-                ctrl,
-                alt,
-                shift,
-                ..
-            } => {
-                is_key_down(*vk)
-                    && is_key_down(VK_CONTROL) == *ctrl
-                    && is_key_down(VK_MENU) == *alt
-                    && is_key_down(VK_SHIFT) == *shift
-            }
-            _ => false,
-        };
-        let joy_down = match joy_binding {
-            HotkeyBinding::Joystick {
-                device_guid,
-                button,
-                ..
-            } => dinput.is_button_down(device_guid, *button),
-            _ => false,
-        };
-
-        let key_edge = !self.prev_key_down && key_down;
-        let joy_edge = !self.prev_joy_down && joy_down;
-        self.prev_key_down = key_down;
-        self.prev_joy_down = joy_down;
-
-        if let Some(until) = self.suppress_until {
-            if Instant::now() < until {
-                return None;
-            }
-            self.suppress_until = None;
+            return BindingTriggers {
+                toggle: None,
+                calibrate: None,
+            };
         }
 
-        if key_edge {
-            Some(key_binding.display_label())
-        } else if joy_edge {
-            Some(joy_binding.display_label())
-        } else {
-            None
+        let suppressed = match self.suppress_until {
+            Some(until) if Instant::now() < until => true,
+            Some(_) => {
+                self.suppress_until = None;
+                false
+            }
+            None => false,
+        };
+
+        BindingTriggers {
+            toggle: self
+                .toggle_edge
+                .poll(toggle_key, toggle_joy, dinput, suppressed),
+            calibrate: self
+                .calib_edge
+                .poll(calib_key, calib_joy, dinput, suppressed),
         }
     }
 }

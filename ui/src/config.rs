@@ -21,8 +21,8 @@ pub enum HotkeyBinding {
     },
 }
 
-impl Default for HotkeyBinding {
-    fn default() -> Self {
+impl HotkeyBinding {
+    pub fn default_toggle_key() -> Self {
         Self::Keyboard {
             vk: 0x56, // 'V'
             ctrl: true,
@@ -31,15 +31,29 @@ impl Default for HotkeyBinding {
             label: "Ctrl+Alt+V".to_string(),
         }
     }
-}
 
-impl HotkeyBinding {
+    pub fn default_calib_key() -> Self {
+        Self::Keyboard {
+            vk: 0x43, // 'C'
+            ctrl: true,
+            alt: false,
+            shift: true,
+            label: "Ctrl+Shift+C".to_string(),
+        }
+    }
+
     pub fn display_label(&self) -> String {
         match self {
             Self::None => "未绑定".to_string(),
             Self::Keyboard { label, .. } => label.clone(),
             Self::Joystick { label, .. } => label.clone(),
         }
+    }
+}
+
+impl Default for HotkeyBinding {
+    fn default() -> Self {
+        Self::default_toggle_key()
     }
 }
 
@@ -87,9 +101,11 @@ pub struct AppConfig {
     pub cockpit_snap_exit_deg: f32,
     pub cockpit_catalog_dir: String,
 
-    // Stage 5: Ergonomics, separate keyboard/mouse & HOTAS toggle bindings, mouse coexistence
+    // Stage 5: Ergonomics, separate keyboard/mouse & HOTAS bindings, mouse coexistence
     pub toggle_key_binding: HotkeyBinding,
     pub toggle_joy_binding: HotkeyBinding,
+    pub calib_key_binding: HotkeyBinding,
+    pub calib_joy_binding: HotkeyBinding,
     pub freeze_on_mouse_buttons: bool,
     pub physical_mouse_yield_sec: f32,
     pub physical_mouse_force_reclaim_sec: f32,
@@ -139,8 +155,10 @@ impl Default for AppConfig {
             cockpit_snap_exit_deg: 3.2,
             cockpit_catalog_dir: String::new(),
 
-            toggle_key_binding: HotkeyBinding::default(),
+            toggle_key_binding: HotkeyBinding::default_toggle_key(),
             toggle_joy_binding: HotkeyBinding::None,
+            calib_key_binding: HotkeyBinding::default_calib_key(),
+            calib_joy_binding: HotkeyBinding::None,
             freeze_on_mouse_buttons: true,
             physical_mouse_yield_sec: 2.5,
             physical_mouse_force_reclaim_sec: 6.0,

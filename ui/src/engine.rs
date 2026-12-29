@@ -1,7 +1,9 @@
 use crate::cockpit_snap::{CockpitCatalog, CockpitSnapper, SnapResult, default_catalog_dirs};
 use crate::config::{AppConfig, HotkeyBinding};
 use crate::gaze_filter::{CalibStepOutcome, EyeSample, FivePointCalibrator, GazeStabilizer};
-use crate::input_bind::{BindingController, DirectInputManager, RecordOutcome, RecordTarget};
+use crate::input_bind::{
+    BindAction, BindingController, DirectInputManager, RecordOutcome, RecordSlot, RecordTarget,
+};
 use crate::win32::{
     HotkeyEvent, HotkeyTracker, beep_async, get_cursor_pos, get_dcs_foreground_rect,
     get_primary_monitor_rect, is_dcs_hook_installed, is_mouse_button_held, move_cursor,
@@ -39,7 +41,7 @@ pub struct TelemetrySnapshot {
     pub hook_installed: bool,
     pub calibrating: bool,
     pub calib_label: String,
-    pub recording_target: Option<RecordTarget>,
+    pub recording_slot: Option<RecordSlot>,
     pub recording_hint: String,
     pub joystick_names: Vec<String>,
     pub logs: Vec<String>,
@@ -67,7 +69,7 @@ impl Default for TelemetrySnapshot {
             hook_installed: false,
             calibrating: false,
             calib_label: String::new(),
-            recording_target: None,
+            recording_slot: None,
             recording_hint: String::new(),
             joystick_names: Vec::new(),
             logs: Vec::new(),
@@ -86,10 +88,9 @@ pub enum EngineCommand {
     UpdateConfig(AppConfig),
     ReloadCatalog,
     RefreshHookStatus,
-    StartRecord(RecordTarget),
+    StartRecord(RecordSlot),
     CancelRecord,
-    ClearKeyBinding,
-    ClearJoyBinding,
+    ClearBinding(RecordSlot),
     RefreshJoysticks,
     PushLog(String),
 }
@@ -397,16 +398,19 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
                     EngineCommand::RefreshHookStatus => {
                         g.snapshot.hook_installed = is_dcs_hook_installed();
                     }
-                    EngineCommand::StartRecord(target) => {
-                        binding_ctrl.start_recording(target, &mut dinput);
+                    EngineCommand::StartRecord(slot) => {
+                        binding_ctrl.start_recording(slot, &mut dinput);
                         recording_hint = "正在准备录制...".to_string();
                         push_log(
                             &mut logs,
-                            match target {
-                                RecordTarget::Keyboard => "开始录制键鼠启停快捷键",
-                                RecordTarget::Joystick => {
-                                    "开始录制外设启停按键（自动屏蔽常按拨片开关）"
+                            match slot.target {
+                                RecordTarget::Keyboard => {
+                                    format!("开始录制键鼠{}快捷键", slot.action.label_zh())
                                 }
+                                RecordTarget::Joystick => format!(
+                                    "开始录制外设{}按键（自动屏蔽常按拨片开关）",
+                                    slot.action.label_zh()
+                                ),
                             },
                         );
                     }
@@ -415,25 +419,39 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
                         recording_hint.clear();
                         push_log(&mut logs, "已取消按键录制");
                     }
-                    EngineCommand::ClearKeyBinding => {
-                        if binding_ctrl.recording_target() == Some(RecordTarget::Keyboard) {
+                    EngineCommand::ClearBinding(slot) => {
+                        if binding_ctrl.recording_slot() == Some(slot) {
                             binding_ctrl.cancel_recording();
                             recording_hint.clear();
                         }
-                        cfg.toggle_key_binding = HotkeyBinding::None;
-                        let _ = cfg.save(&cfg_path);
-                        g.config = cfg.clone();
-                        push_log(&mut logs, "已清除键鼠启停快捷键");
-                    }
-                    EngineCommand::ClearJoyBinding => {
-                        if binding_ctrl.recording_target() == Some(RecordTarget::Joystick) {
-                            binding_ctrl.cancel_recording();
-                            recording_hint.clear();
+                        match (slot.action, slot.target) {
+                            (BindAction::Toggle, RecordTarget::Keyboard) => {
+                                cfg.toggle_key_binding = HotkeyBinding::None;
+                            }
+                            (BindAction::Toggle, RecordTarget::Joystick) => {
+                                cfg.toggle_joy_binding = HotkeyBinding::None;
+                            }
+                            (BindAction::Calibrate, RecordTarget::Keyboard) => {
+                                cfg.calib_key_binding = HotkeyBinding::None;
+                            }
+                            (BindAction::Calibrate, RecordTarget::Joystick) => {
+                                cfg.calib_joy_binding = HotkeyBinding::None;
+                            }
                         }
-                        cfg.toggle_joy_binding = HotkeyBinding::None;
                         let _ = cfg.save(&cfg_path);
                         g.config = cfg.clone();
-                        push_log(&mut logs, "已清除外设启停按键");
+                        push_log(
+                            &mut logs,
+                            format!(
+                                "已清除{}{}",
+                                if slot.target == RecordTarget::Keyboard {
+                                    "键鼠"
+                                } else {
+                                    "外设"
+                                },
+                                slot.action.label_zh()
+                            ),
+                        );
                     }
                     EngineCommand::RefreshJoysticks => {
                         dinput.refresh_devices();
@@ -460,12 +478,22 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
                 RecordOutcome::Pending(hint) => {
                     recording_hint = hint;
                 }
-                RecordOutcome::Captured(target, new_binding) => {
+                RecordOutcome::Captured(slot, new_binding) => {
                     let lbl = new_binding.display_label();
                     recording_hint.clear();
-                    match target {
-                        RecordTarget::Keyboard => cfg.toggle_key_binding = new_binding,
-                        RecordTarget::Joystick => cfg.toggle_joy_binding = new_binding,
+                    match (slot.action, slot.target) {
+                        (BindAction::Toggle, RecordTarget::Keyboard) => {
+                            cfg.toggle_key_binding = new_binding;
+                        }
+                        (BindAction::Toggle, RecordTarget::Joystick) => {
+                            cfg.toggle_joy_binding = new_binding;
+                        }
+                        (BindAction::Calibrate, RecordTarget::Keyboard) => {
+                            cfg.calib_key_binding = new_binding;
+                        }
+                        (BindAction::Calibrate, RecordTarget::Joystick) => {
+                            cfg.calib_joy_binding = new_binding;
+                        }
                     }
                     let _ = cfg.save(&cfg_path);
                     shared.lock().unwrap().config = cfg.clone();
@@ -473,12 +501,13 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
                     push_log(
                         &mut logs,
                         format!(
-                            "已绑定{}启停快捷键 -> {lbl}",
-                            if target == RecordTarget::Keyboard {
+                            "已绑定{}{}快捷键 -> {lbl}",
+                            if slot.target == RecordTarget::Keyboard {
                                 "键鼠"
                             } else {
                                 "外设"
-                            }
+                            },
+                            slot.action.label_zh(),
                         ),
                     );
                 }
@@ -488,43 +517,48 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
                     push_log(&mut logs, reason);
                 }
             }
-        } else if let Some(triggered_label) = binding_ctrl.poll_toggle(
-            &cfg.toggle_key_binding,
-            &cfg.toggle_joy_binding,
-            &dinput,
-        ) {
-            if calibrator.active {
-                calibrator.cancel();
-            }
-            paused = !paused;
-            last_injected_px = None;
-            mouse_owned = false;
-            beep_async(if paused { 520 } else { 880 }, 90, cfg.audio_feedback);
-            push_log(
-                &mut logs,
-                if paused {
-                    format!("[快捷键 {triggered_label}] 已暂停眼追光标")
-                } else {
-                    format!("[快捷键 {triggered_label}] 已启用眼追光标")
-                },
+        } else {
+            let triggers = binding_ctrl.poll_bindings(
+                &cfg.toggle_key_binding,
+                &cfg.toggle_joy_binding,
+                &cfg.calib_key_binding,
+                &cfg.calib_joy_binding,
+                &dinput,
             );
+            if let Some(triggered_label) = triggers.toggle {
+                if calibrator.active {
+                    calibrator.cancel();
+                }
+                paused = !paused;
+                last_injected_px = None;
+                mouse_owned = false;
+                beep_async(if paused { 520 } else { 880 }, 90, cfg.audio_feedback);
+                push_log(
+                    &mut logs,
+                    if paused {
+                        format!("[快捷键 {triggered_label}] 已暂停眼追光标")
+                    } else {
+                        format!("[快捷键 {triggered_label}] 已启用眼追光标")
+                    },
+                );
+            }
+            if let Some(triggered_label) = triggers.calibrate {
+                if calibrator.active {
+                    calibrator.cancel();
+                    beep_async(380, 120, cfg.audio_feedback);
+                    push_log(&mut logs, format!("[快捷键 {triggered_label}] 取消五点校准"));
+                } else {
+                    paused = false;
+                    let msg = calibrator.start(now_s);
+                    beep_async(660, 100, cfg.audio_feedback);
+                    push_log(&mut logs, format!("[快捷键 {triggered_label}] {msg}"));
+                }
+            }
         }
 
         if !binding_ctrl.is_recording() {
             for ev in hotkeys.poll() {
                 match ev {
-                    HotkeyEvent::StartCalibrate => {
-                        if calibrator.active {
-                            calibrator.cancel();
-                            beep_async(380, 120, cfg.audio_feedback);
-                            push_log(&mut logs, "[热键] 取消五点校准");
-                        } else {
-                            paused = false;
-                            let msg = calibrator.start(now_s);
-                            beep_async(660, 100, cfg.audio_feedback);
-                            push_log(&mut logs, msg);
-                        }
-                    }
                     HotkeyEvent::Recenter => {
                         calibrator.cancel();
                         recenter_samples.clear();
@@ -870,7 +904,7 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
             s.snap_paired = last_snap.paired;
             s.calibrating = calibrator.active;
             s.calib_label = calibrator.current_label();
-            s.recording_target = binding_ctrl.recording_target();
+            s.recording_slot = binding_ctrl.recording_slot();
             s.recording_hint = recording_hint.clone();
             s.joystick_names = dinput.device_names();
             s.logs = logs.iter().cloned().collect();
