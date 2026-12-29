@@ -12,14 +12,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::time::Duration;
 
-pub struct EyeMouseApp {
+pub struct PicoDcsGazeApp {
     shared: SharedState,
     snapshot: TelemetrySnapshot,
     config: AppConfig,
     active_tab: usize,
 }
 
-impl EyeMouseApp {
+impl PicoDcsGazeApp {
     pub fn new(shared: SharedState, cx: &mut Context<Self>) -> Self {
         let (snapshot, config) = {
             let g = shared.lock().unwrap();
@@ -119,7 +119,7 @@ impl EyeMouseApp {
                                 .flex_shrink_0()
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
-                                .child("PICO DCS EyeMouse"),
+                                .child("PICO DCS Gaze"),
                         )
                         .child(self.status_badge()),
                 )
@@ -815,7 +815,7 @@ impl EyeMouseApp {
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(if hook_ok {
-                                        "Hook 状态：已安装 (Saved Games\\DCS\\Scripts\\Hooks\\pico-eyemouse-cockpit.lua)"
+                                        "Hook 状态：已安装 (Saved Games\\DCS\\Scripts\\Hooks\\pico-dcs-gaze-cockpit.lua)"
                                     } else {
                                         "Hook 状态：未安装"
                                     }),
@@ -1239,7 +1239,7 @@ impl EyeMouseApp {
     }
 }
 
-impl Render for EyeMouseApp {
+impl Render for PicoDcsGazeApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content: AnyElement = match self.active_tab {
             1 => self.render_tab_cockpit_snap(cx).into_any_element(),

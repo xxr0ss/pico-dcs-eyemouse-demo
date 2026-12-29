@@ -126,7 +126,7 @@ def _in_basis(v: Vec3, fwd: Vec3, up: Vec3, right: Vec3) -> Vec3:
 
 
 def parse_cockpit_packet(data: bytes, now_s: float | None = None) -> CockpitPosePacket | None:
-    """Parse a tab-separated PXC1 UDP packet from pico-eyemouse-cockpit.lua."""
+    """Parse a tab-separated PXC1 UDP packet from pico-dcs-gaze-cockpit.lua."""
     try:
         text = data.decode("utf-8", errors="ignore").strip()
     except Exception:

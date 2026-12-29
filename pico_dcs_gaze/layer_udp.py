@@ -1,4 +1,4 @@
-"""Receiver for 76-byte native 3D eye-gaze packets streamed by XR_APILAYER_PICO_dcs_eye_mouse."""
+"""Receiver for 76-byte native 3D eye-gaze packets streamed by XR_APILAYER_PICO_dcs_gaze."""
 
 from __future__ import annotations
 
@@ -118,7 +118,7 @@ def decode_layer_packet(
 
 
 class LayerUdpReceiver:
-    """Low-latency listener on 127.0.0.1:29777 for XR_APILAYER_PICO_dcs_eye_mouse."""
+    """Low-latency listener on 127.0.0.1:29777 for XR_APILAYER_PICO_dcs_gaze."""
 
     def __init__(self, host: str = "127.0.0.1", port: int = 29777) -> None:
         self.host = host

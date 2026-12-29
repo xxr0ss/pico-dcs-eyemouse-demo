@@ -1,4 +1,4 @@
-"""Main 90 Hz PICO DCS EyeMouse Demo application."""
+"""Main 90 Hz PICO DCS Gaze application."""
 
 from __future__ import annotations
 
@@ -147,7 +147,7 @@ def print_banner(
         else "OFF"
     )
     print("=" * 80)
-    print("  PICO DCS EyeMouse Demo")
+    print("  PICO DCS Gaze")
     print("=" * 80)
     print(f"  Mode       : {mode_desc}")
     print(f"  Eye Source : {source_info}")
@@ -469,7 +469,7 @@ def run_app(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="PICO DCS EyeMouse Demo")
+    parser = argparse.ArgumentParser(description="PICO DCS Gaze")
     parser.add_argument(
         "--config",
         type=Path,

@@ -436,9 +436,9 @@ class OpenXrEyeReceiver:
             next=None,
             createFlags=0,
             applicationInfo=_XrApplicationInfo(
-                applicationName=b"PicoDcsEyeMouse",
+                applicationName=b"PicoDcsGaze",
                 applicationVersion=1,
-                engineName=b"PicoDcsEyeMouse",
+                engineName=b"PicoDcsGaze",
                 engineVersion=1,
                 apiVersion=_xr_ver(1, 0, 0),
             ),

@@ -204,7 +204,7 @@ pub fn dcs_hooks_paths() -> Vec<PathBuf> {
         for name in ["DCS", "DCS.openbeta"] {
             let dir = sg.join(name);
             if dir.is_dir() {
-                out.push(dir.join("Scripts").join("Hooks").join("pico-eyemouse-cockpit.lua"));
+                out.push(dir.join("Scripts").join("Hooks").join("pico-dcs-gaze-cockpit.lua"));
             }
         }
     }
@@ -218,7 +218,7 @@ pub fn is_dcs_hook_installed() -> bool {
 pub fn install_dcs_hook(project_root: &Path) -> Result<String, String> {
     let src = project_root
         .join("dcs_hook")
-        .join("pico-eyemouse-cockpit.lua");
+        .join("pico-dcs-gaze-cockpit.lua");
     if !src.exists() {
         return Err(format!("找不到脚本: {}", src.display()));
     }
@@ -230,6 +230,10 @@ pub fn install_dcs_hook(project_root: &Path) -> Result<String, String> {
     for dst in targets {
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            let legacy = parent.join("pico-eyemouse-cockpit.lua");
+            if legacy.exists() {
+                let _ = fs::remove_file(&legacy);
+            }
         }
         fs::copy(&src, &dst).map_err(|e| e.to_string())?;
         installed.push(dst.display().to_string());
@@ -243,6 +247,13 @@ pub fn uninstall_dcs_hook() -> Result<String, String> {
         if dst.exists() {
             fs::remove_file(&dst).map_err(|e| e.to_string())?;
             count += 1;
+        }
+        if let Some(parent) = dst.parent() {
+            let legacy = parent.join("pico-eyemouse-cockpit.lua");
+            if legacy.exists() {
+                fs::remove_file(&legacy).map_err(|e| e.to_string())?;
+                count += 1;
+            }
         }
     }
     Ok(format!("已卸载 DCS Hook ({count} 处)"))

@@ -3,7 +3,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$src = Join-Path $PSScriptRoot "pico-eyemouse-cockpit.lua"
+$src = Join-Path $PSScriptRoot "pico-dcs-gaze-cockpit.lua"
 if (-not (Test-Path $src)) {
     throw "Hook script not found: $src"
 }
@@ -28,7 +28,11 @@ if ($targets.Count -eq 0) {
 foreach ($profile in $targets) {
     $hooksDir = Join-Path $profile "Scripts\Hooks"
     New-Item -ItemType Directory -Path $hooksDir -Force | Out-Null
-    $dst = Join-Path $hooksDir "pico-eyemouse-cockpit.lua"
+    $legacyDst = Join-Path $hooksDir "pico-eyemouse-cockpit.lua"
+    if (Test-Path $legacyDst) {
+        Remove-Item -Path $legacyDst -Force
+    }
+    $dst = Join-Path $hooksDir "pico-dcs-gaze-cockpit.lua"
     Copy-Item -Path $src -Destination $dst -Force
     Write-Host "[OK] Installed DCS Lua hook -> $dst"
 }

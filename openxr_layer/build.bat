@@ -20,8 +20,8 @@ if errorlevel 1 (
     if errorlevel 1 exit /b 1
 )
 
-cl.exe /nologo /O2 /MD /EHsc /LD /std:c++17 /W3 "%~dp0layer.cpp" /Fe:"%~dp0XR_APILAYER_PICO_dcs_eye_mouse.dll" /Fo:"%~dp0layer.obj" /link ws2_32.lib
+cl.exe /nologo /O2 /MD /EHsc /LD /std:c++17 /W3 "%~dp0layer.cpp" /Fe:"%~dp0XR_APILAYER_PICO_dcs_gaze.dll" /Fo:"%~dp0layer.obj" /link ws2_32.lib
 if errorlevel 1 exit /b %errorlevel%
 
-del /q "%~dp0layer.obj" "%~dp0XR_APILAYER_PICO_dcs_eye_mouse.exp" "%~dp0XR_APILAYER_PICO_dcs_eye_mouse.lib" 2>nul
-echo [OK] Built %~dp0XR_APILAYER_PICO_dcs_eye_mouse.dll
+del /q "%~dp0layer.obj" "%~dp0XR_APILAYER_PICO_dcs_gaze.exp" "%~dp0XR_APILAYER_PICO_dcs_gaze.lib" 2>nul
+echo [OK] Built %~dp0XR_APILAYER_PICO_dcs_gaze.dll

@@ -18,14 +18,16 @@ if ($DcsProfilePath -ne "") {
 
 $removed = 0
 foreach ($profile in $targets) {
-    $dst = Join-Path $profile "Scripts\Hooks\pico-eyemouse-cockpit.lua"
-    if (Test-Path $dst) {
-        Remove-Item -Path $dst -Force
-        Write-Host "[OK] Removed DCS Lua hook: $dst"
-        $removed++
+    foreach ($fileName in @("pico-dcs-gaze-cockpit.lua", "pico-eyemouse-cockpit.lua")) {
+        $dst = Join-Path $profile "Scripts\Hooks\$fileName"
+        if (Test-Path $dst) {
+            Remove-Item -Path $dst -Force
+            Write-Host "[OK] Removed DCS Lua hook: $dst"
+            $removed++
+        }
     }
 }
 
 if ($removed -eq 0) {
-    Write-Host "[INFO] No installed pico-eyemouse-cockpit.lua hook found."
+    Write-Host "[INFO] No installed pico-dcs-gaze-cockpit.lua hook found."
 }

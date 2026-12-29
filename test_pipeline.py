@@ -5,11 +5,11 @@ from __future__ import annotations
 import struct
 import unittest
 
-from pico_eye_dcs.config import AppConfig
-from pico_eye_dcs.gaze_filter import GazeStabilizer, solve_five_point_calibration
-from pico_eye_dcs.layer_udp import LAYER_PACKET_FMT, LAYER_PACKET_SIZE, decode_layer_packet
-from pico_eye_dcs.pico_openxr import HmdFovInfo, _XrQuaternionf, gaze_quat_to_tangent_norm
-from pico_eye_dcs.pico_udp import (
+from pico_dcs_gaze.config import AppConfig
+from pico_dcs_gaze.gaze_filter import GazeStabilizer, solve_five_point_calibration
+from pico_dcs_gaze.layer_udp import LAYER_PACKET_FMT, LAYER_PACKET_SIZE, decode_layer_packet
+from pico_dcs_gaze.pico_openxr import HmdFovInfo, _XrQuaternionf, gaze_quat_to_tangent_norm
+from pico_dcs_gaze.pico_udp import (
     IDX_EYE_BLINK_L,
     IDX_EYE_BLINK_R,
     IDX_EYE_LOOK_DOWN_L,
@@ -36,7 +36,7 @@ def make_pico_packet(values: dict[int, float], ts: int = 123456789) -> bytes:
     return header + body + padding
 
 
-class TestPicoDcsEyeMouse(unittest.TestCase):
+class TestPicoDcsGaze(unittest.TestCase):
     def test_decode_directions_and_blink(self) -> None:
         pkt = make_pico_packet({
             IDX_EYE_LOOK_IN_L: 0.6,
@@ -233,7 +233,7 @@ class TestPicoDcsEyeMouse(unittest.TestCase):
     def test_cockpit_3d_snapping_and_hysteresis(self) -> None:
         import math
         from pathlib import Path
-        from pico_eye_dcs.cockpit_snap import (
+        from pico_dcs_gaze.cockpit_snap import (
             CockpitCatalog,
             CockpitControl,
             CockpitModel,

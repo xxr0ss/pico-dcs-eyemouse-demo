@@ -1,4 +1,4 @@
--- PICO DCS EyeMouse — Lightweight DCS GameGUI Cockpit Pose UDP Bridge
+-- PICO DCS Gaze — Lightweight DCS GameGUI Cockpit Pose UDP Bridge
 -- Streams frame-aligned ownship + camera pose to 127.0.0.1:29778 for 3D cockpit switch snapping.
 -- Standalone hook file: never modifies Export.lua or any other Scripts\Hooks\*.lua file.
 -- Uninstall cleanly at any time via dcs_hook\uninstall_hook.ps1 or the UI "卸载" button.
@@ -10,7 +10,7 @@ end
 
 local function log_info(msg)
     if log and type(log.write) == "function" then
-        pcall(log.write, "PICO_EYEMOUSE", log.INFO or 2, msg)
+        pcall(log.write, "PICO_DCS_GAZE", log.INFO or 2, msg)
     end
 end
 
@@ -212,7 +212,7 @@ function callbacks.onSimulationStop()
 end
 
 if pcall(DCS.setUserCallbacks, callbacks) then
-    log_info("Loaded pico-eyemouse-cockpit.lua (UDP 127.0.0.1:29778)")
+    log_info("Loaded pico-dcs-gaze-cockpit.lua (UDP 127.0.0.1:29778)")
     send_state("MENU")
 end
 end

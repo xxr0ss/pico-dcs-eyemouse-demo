@@ -8,7 +8,7 @@ mod gaze_filter;
 mod input_bind;
 mod win32;
 
-use app_view::EyeMouseApp;
+use app_view::PicoDcsGazeApp;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::*;
@@ -32,7 +32,7 @@ fn main() {
 
             let shared_for_window = shared.clone();
             gpui_kit::open_window(options, cx, move |_, cx| {
-                cx.new(|cx| EyeMouseApp::new(shared_for_window, cx))
+                cx.new(|cx| PicoDcsGazeApp::new(shared_for_window, cx))
             })
             .detach_and_log_err(cx);
         });

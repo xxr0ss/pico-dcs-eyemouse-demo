@@ -1,18 +1,18 @@
-# PICO DCS EyeMouse Demo (`pico-dcs-eyemouse-demo`)
+# PICO DCS Gaze (`pico-dcs-gaze`)
 
-将 **PICO Space Pro** 的原生 3D OpenXR 眼动追踪映射为 **DCS World VR** 座舱鼠标光标的开源技术验证 Demo（配合 HOTAS 摇杆键进行左/右键与滚轮操作，实现“看哪点哪”）。
+将 **PICO Space Pro**（以及兼容标准 OpenXR 眼追扩展的 PCVR 头显）的原生 3D 眼动追踪映射为 **DCS World VR** 座舱鼠标光标的开源工具，配合 HOTAS 摇杆键进行左/右键与滚轮操作，实现低延迟、零漂移的“看哪点哪”。
 
-> **说明**：本项目定位为**技术验证与经验分享 Demo**，无高频维护迭代计划。代码结构清晰，欢迎直接 Fork、二次开发或参考其中的 OpenXR API Layer、3D 座舱开关吸附与 DirectInput 外设热键实现。
+> **零厂商 SDK 依赖**：底层基于纯标准 **OpenXR 1.0/1.1 ABI**（`XR_FB_eye_tracking_social` + `XR_VARJO_quad_views` 兜底），不依赖任何 PICO 私有 SDK，当前在 PICO Space Pro (`PicoStreaming-OpenXR`) 上完整实测通过。
 
-*(English summary: Proof-of-concept demo mapping native 3D eye tracking from PICO Space Pro via OpenXR onto the DCS World VR cockpit mouse cursor, with a native Rust `gpui-kit` desktop UI, 3D cockpit switch snapping, and HOTAS hotkey support.)*
+*(English summary: Native OpenXR 3D eye-tracking cockpit cursor for DCS World VR — built with a thin C++ OpenXR API Layer, 3D cockpit switch snapping, 4-stage gaze stabilization, and a GPU-accelerated Rust `gpui-kit` desktop UI with dual keyboard/HOTAS hotkeys.)*
 
-![PICO DCS EyeMouse 主界面](docs/ui-main.png)
+![PICO DCS Gaze 主界面](docs/ui-main.png)
 
 ---
 
 ## 核心特性
 
-* **真 3D 原生眼追（零漂移）**：通过极薄的 C++ OpenXR API Layer 在 `DCS.exe` 同一 OpenXR 焦点会话内读取 `XR_FB_eye_tracking_social`（并支持 `XR_VARJO_quad_views` 眼追中心兜底）以及当帧精确 FOV，以 90 Hz 通过本地 UDP（`127.0.0.1:29777`）转发给外部控制端。
+* **真 3D 原生眼追（零漂移、零厂商 SDK）**：通过极薄的 C++ OpenXR API Layer 在 `DCS.exe` 同一 OpenXR 焦点会话内读取 `XR_FB_eye_tracking_social`（并支持 `XR_VARJO_quad_views` 眼追中心兜底）以及当帧精确 FOV，以 90 Hz 通过本地 UDP（`127.0.0.1:29777`）转发给外部控制端。
 * **解耦架构、零侵入**：C++ Layer 仅对 `DCS.exe` 生效（其他 VR 应用零开销透明直通），无需重编译或重启 DCS 即可实时调节稳像与吸附参数；可与 DCS 原生眼追 Quad-Views（动态注视点渲染）完美共存。
 * **现代化原生桌面 UI（`gpui-kit`）**：内置基于 [longbridge/gpui-kit](https://github.com/longbridge/gpui-kit)（Rust GPUI GPU 加速）的紧凑三标签页控制台（**总览与快捷键** / **3D 座舱吸附** / **稳像与高级**），支持自定义可拖动标题栏、明暗主题切换、一键安装/卸载 DCS Hook 与参数实时持久化。
 * **键鼠 + HOTAS 外设独立双快捷键（启停 & 5 点校准，屏蔽常按拨片）**：
@@ -32,17 +32,17 @@
 ## 整体架构
 
 ```text
-PICO Space Pro (PICO OS 6)
+PICO Space Pro (PICO OS 6) / OpenXR Eye-Tracking Headset
   │  PICO Connect (Native OpenXR Runtime: PicoStreaming-OpenXR)
   ▼
 DCS.exe (OpenXR Focused Session + Native Quad-Views)
-  │  ├─ Hooked by: XR_APILAYER_PICO_dcs_eye_mouse.dll (~300 lines C++)
+  │  ├─ Hooked by: XR_APILAYER_PICO_dcs_gaze.dll (~300 lines C++, pure OpenXR ABI)
   │  │    └─ 76-byte UDP ("PXEY") -> 127.0.0.1:29777 @ 90 Hz (3D Gaze + FOV)
-  │  └─ DCS GameGUI Lua Hook: pico-eyemouse-cockpit.lua (optional 3D snapping)
+  │  └─ DCS GameGUI Lua Hook: pico-dcs-gaze-cockpit.lua (optional 3D snapping)
   │       └─ Tab-separated UDP ("PXC1") -> 127.0.0.1:29778 (1-frame aligned pose)
   ▼
 GPUI-Kit Native Desktop UI + 90 Hz Rust Engine (ui/)   OR   Python CLI (run.py)
-  ├─ Dual Toggle Hotkeys: Keyboard/Mouse (Win32) + DirectInput8 128-Button HOTAS
+  ├─ Dual Hotkeys (Toggle + Calibrate): Keyboard/Mouse + DirectInput8 128-Button HOTAS
   ├─ 3D Tangent-Plane Projection + 5-Point Direct Crosshair Calibration
   ├─ 3D Cockpit Control Projection & Angular Hysteresis Snapping (2.2° / 3.2°)
   ├─ Pre-Blink Lookback Freeze + One-Euro Filter + Magnetic Fixation Lock
@@ -92,7 +92,7 @@ powershell -ExecutionPolicy Bypass -File openxr_layer\install_layer.ps1
 可以在 Rust 桌面 UI 的 **「3D 座舱吸附」** 标签页中一键安装/卸载，或在 PowerShell 执行：
 
 ```powershell
-# 安装独立单文件 Hook 到 Saved Games\DCS\Scripts\Hooks\pico-eyemouse-cockpit.lua
+# 安装独立单文件 Hook 到 Saved Games\DCS\Scripts\Hooks\pico-dcs-gaze-cockpit.lua
 powershell -ExecutionPolicy Bypass -File dcs_hook\install_hook.ps1
 
 # 随时安全卸载（不影响 Tacview / SRS 等其他既有 Hook）
@@ -108,10 +108,10 @@ powershell -ExecutionPolicy Bypass -File dcs_hook\uninstall_hook.ps1
 cd ui
 cargo run --release
 ```
-（编译产物位于 `ui\target\release\pico-dcs-eyemouse-ui.exe`。）
+（编译产物位于 `ui\target\release\pico-dcs-gaze-ui.exe`。）
 1. 在 **「总览与快捷键」** 中可为 **一键启用/暂停**（默认 `Ctrl+Alt+V`）和 **5 点自动校准**（默认 `Ctrl+Shift+C`）分别录制键鼠快捷键与摇杆/油门按键（自动屏蔽常按拨片开关）。
 2. 启动 **DCS World VR** 并进入任意飞机座舱（先按 `Num5` 居中坐姿高度）。
-3. 点击顶部 **「5 点校准」** 或直接在座舱内按 `Ctrl + Shift + C`，听到提示音后依次注视 DCS 视野中央甜点区出现的 5 个 `+` 准星（正中 → 左 → 右 → 上 → 下），约 10 秒完成自动校准并自动保存至 `config.json`。
+3. 点击顶部 **「5 点校准」** 或直接在座舱内触发校准快捷键，听到提示音后依次注视 DCS 视野中央甜点区出现的 5 个 `+` 准星（正中 → 左 → 右 → 上 → 下），约 10 秒完成自动校准并自动保存至 `config.json`。
 
 #### 方式 B：直接运行零依赖 Python 命令行
 1. 启动 **DCS World VR** 并进入任意飞机座舱（先按 `Num5` 居中坐姿高度）。
@@ -158,7 +158,7 @@ cargo run --release
    * DCS VR 的可视视野大约只覆盖其桌面窗口中部的 50% 左右，因此校准靶点需放在甜点区（如 `0.37~0.63`）并相应缩小磁吸死区半径，避免靶点贴边导致眼动畸变。
 5. **3D 座舱开关吸附的高速飞行 1 帧位置滞后（`prev_pos/prev_att` 对齐）**
    * 在 DCS 的 `onSimulationFrame` 回调中，`Export.LoGetSelfData()`（飞机世界坐标/姿态）往往领先于 `Export.LoGetCameraPosition()`（当帧渲染相机）约 1 帧。在 200 m/s（~720 km/h）巡航时，1 帧（~11 ms）就会产生约 2 米的世界坐标差，直接拿同帧数据投影会导致座舱开关全部偏出视野。
-   * [dcs_hook/pico-eyemouse-cockpit.lua](dcs_hook/pico-eyemouse-cockpit.lua) 缓存上一帧飞机姿态并自动与当前帧相机配对（通过相机到座舱原点的距离验证配对是否生效），从而在任意飞行速度下保持 3D 座舱开关精准贴合。
+   * [dcs_hook/pico-dcs-gaze-cockpit.lua](dcs_hook/pico-dcs-gaze-cockpit.lua) 缓存上一帧飞机姿态并自动与当前帧相机配对（通过相机到座舱原点的距离验证配对是否生效），从而在任意飞行速度下保持 3D 座舱开关精准贴合。
    * 同时，脚本全程封装在局部 `do ... end` 闭包内并在加载 `socket` 后还原 `package.path`/`package.cpath`，确保不会污染或破坏用户的其他 DCS Hook。
 6. **HOTAS 物理常按拨片开关导致录制热键误触发的基线屏蔽**
    * 许多飞行油门与面板（如 Winwing、VKB S-TECS 等）带有两段/三段物理保持拨片开关，在未触碰时会持续向 DirectInput 上报 `pressed = true`。如果录键逻辑直接扫“当前哪个键被按下”，会立刻被常按开关抢占，用户根本无法录到想绑的按键。
@@ -172,7 +172,7 @@ cargo run --release
 ## 目录结构
 
 ```text
-pico-dcs-eyemouse-demo/
+pico-dcs-gaze/
 ├── docs/
 │   └── ui-main.png                              # 桌面 UI 主界面截图
 ├── ui/                                          # 基于 longbridge/gpui-kit 的原生桌面 UI + 90 Hz Rust 引擎
@@ -188,16 +188,16 @@ pico-dcs-eyemouse-demo/
 │       ├── config.rs                            # 与 Python 共用的 config.json 读写与快捷键绑定配置
 │       └── win32.rs                             # Win32 高 DPI 光标注入、全局热键与 DCS Hook 安装/卸载
 ├── dcs_hook/
-│   ├── pico-eyemouse-cockpit.lua                # 独立 DCS GameGUI Hook（1 帧对齐机位/相机 UDP 29778）
+│   ├── pico-dcs-gaze-cockpit.lua                # 独立 DCS GameGUI Hook（1 帧对齐机位/相机 UDP 29778）
 │   ├── install_hook.ps1                         # 一键安装到 Saved Games\DCS\Scripts\Hooks
 │   └── uninstall_hook.ps1                       # 一键安全卸载
 ├── openxr_layer/
-│   ├── layer.cpp                                # 极薄 C++ OpenXR API Layer（仅对 DCS.exe 激活）
-│   ├── XR_APILAYER_PICO_dcs_eye_mouse.json      # OpenXR 隐式 API Layer 清单
+│   ├── layer.cpp                                # 极薄 C++ OpenXR API Layer（仅对 DCS.exe 激活，零厂商 SDK）
+│   ├── XR_APILAYER_PICO_dcs_gaze.json           # OpenXR 隐式 API Layer 清单
 │   ├── build.bat                                # 自动查找 MSVC 编译 64 位 DLL
 │   ├── install_layer.ps1                        # 注册到 HKCU（免管理员）
 │   └── uninstall_layer.ps1                      # 一键卸载注册表项
-├── pico_eye_dcs/
+├── pico_dcs_gaze/
 │   ├── app.py                                   # Python 主循环、热键、智能鼠标让权与五点校准状态机
 │   ├── cockpit_snap.py                          # Python 版 3D 座舱开关投影与迟滞吸附
 │   ├── config.py                                # 配置模型与读写

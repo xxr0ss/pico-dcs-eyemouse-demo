@@ -1,4 +1,4 @@
-// XR_APILAYER_PICO_dcs_eye_mouse
+// XR_APILAYER_PICO_dcs_gaze
 // Ultra-thin OpenXR API Layer that runs inside DCS.exe's focused OpenXR session
 // and streams true 3D eye-gaze rays (XR_FB_eye_tracking_social + Quad-Views fovea fallback)
 // plus exact per-frame eye FOV to localhost UDP 127.0.0.1:29777.
@@ -250,7 +250,7 @@ static_assert(sizeof(PicoLayerGazePacket) == 76, "PicoLayerGazePacket must be 76
 
 namespace {
 
-constexpr const char* kLayerName = "XR_APILAYER_PICO_dcs_eye_mouse";
+constexpr const char* kLayerName = "XR_APILAYER_PICO_dcs_gaze";
 constexpr uint16_t    kUdpPort   = 29777;
 
 struct LayerState {
