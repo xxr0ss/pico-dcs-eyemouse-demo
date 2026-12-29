@@ -1,35 +1,115 @@
 # PICO DCS Gaze (`pico-dcs-gaze`)
 
-将 **PICO Space Pro**（以及兼容标准 OpenXR 眼追扩展的 PCVR 头显）的原生 3D 眼动追踪映射为 **DCS World VR** 座舱鼠标光标的开源工具，配合 HOTAS 摇杆键进行左/右键与滚轮操作，实现低延迟、零漂移的“看哪点哪”。
+将 **PICO Space Pro**（以及兼容标准 OpenXR 眼追扩展的 PCVR 头显）的原生 3D 眼动追踪映射为 **DCS World VR** 座舱与菜单鼠标光标的开源工具，配合 HOTAS 摇杆键操作左/右键与滚轮，实现低延迟、零漂移的“看哪点哪”。
 
-> **零厂商 SDK 依赖**：底层基于纯标准 **OpenXR 1.0/1.1 ABI**（`XR_FB_eye_tracking_social` + `XR_VARJO_quad_views` 兜底），不依赖任何 PICO 私有 SDK，当前在 PICO Space Pro (`PicoStreaming-OpenXR`) 上完整实测通过。
+*(English: Native OpenXR 3D eye-tracking cursor for DCS World VR — zero vendor SDK, native VR HUD & 1.5 m calibration target, 6DoF menu plane, 3D cockpit switch snapping, and a GPU-accelerated Rust `gpui-kit` desktop UI.)*
 
-*(English summary: Native OpenXR 3D eye-tracking cockpit cursor for DCS World VR — built with a thin C++ OpenXR API Layer, 3D cockpit switch snapping, 4-stage gaze stabilization, and a GPU-accelerated Rust `gpui-kit` desktop UI with dual keyboard/HOTAS hotkeys.)*
+## 核心特性
+
+* **指哪打哪、零漂移**：看哪个座舱开关光标就落在哪，兼容 DCS 动态注视点渲染（Quad-Views），调参无需重启游戏。
+* **免手调参数，10 秒自动校准**：在头显内跟着黄色 `+` 靶环看 5 个点即可一步对齐，全程无需摘头显；主菜单支持独立校准。
+* **座舱开关磁吸 + 防抖防眨眼跳**：盯住密集小开关自动吸附不微抖，眨眼不跳光标，按下摇杆左键点击时纹丝不动。
+* **主菜单转头、动身同样精准**：在 DCS 主菜单与暂停菜单里转头看角落或平移坐姿，光标稳稳跟在按钮上不会往中间回缩。
+* **与物理鼠标自然共存**：挪动或点击物理鼠标时自动让权不拔河，停手后视线转向新面板再自动接管。
+* **键鼠 + HOTAS 独立双快捷键**：一键启停与 5 点校准均支持分别录制键鼠和摇杆/油门按键，自动屏蔽油门上的常按拨片开关。
+* **开箱即用的现代桌面 UI**：下载便携包免编译直接运行，支持明暗主题、单实例防多开与一键安装/卸载 DCS 联动脚本。
 
 ![PICO DCS Gaze 主界面](docs/ui-main.png)
 
 ---
 
-## 核心特性
+## 快速开始
 
-* **真 3D 原生眼追（零漂移、零厂商 SDK）**：通过极薄的 C++ OpenXR API Layer 在 `DCS.exe` 同一 OpenXR 焦点会话内读取 `XR_FB_eye_tracking_social`（并支持 `XR_VARJO_quad_views` 眼追中心兜底）、当帧精确 FOV 以及 `LOCAL` 空间头显 6DoF 姿态，以 90 Hz 通过本地 UDP（`127.0.0.1:29777`）转发给外部控制端。
-* **原生 OpenXR VR Overlay（固定景深校准靶环 + 状态 HUD）**：在 `xrEndFrame` 通过 D3D11 `XrCompositionLayerQuad` 原生叠加高清晰透明图层（Rust 端通过无锁共享内存渲染，静态零拷贝）：
-  * **1.50 m 固定景深五点校准靶环**：中心采用 DCS 标志性明黄色细线 `+` 配青色定位环与顺时针采集进度弧，彻底消除借用游戏光标时在 0.5 m 座舱框与无穷远天空之间来回跳变导致的双眼聚散误差；
-  * **顶部轻量 VR 状态 HUD**：启停（`GAZE ACTIVE / PAUSED`）、单点归零（`CENTER ZEROED`）、3D 吸附开关（`3D SNAP ON/OFF`）与菜单校准步骤均有清晰浮窗反馈，无需只靠提示音盲猜。
-* **主菜单 6DoF 3D 平面防回弹模式（自动切换）**：结合 Lua Hook 自动识别主菜单 / 暂停菜单与座舱（含多人禁导出服防误判），在菜单内融合 `LOCAL` 空间头显 **6DoF 旋转 + 平移位置** 做严格透视射线-平面求交（不用 `atan2`），不仅转头看菜单角落时光标稳稳钉住绝不回缩，身体前后左右平移时也能按挂屏距离（默认 `2.0 m`，可在 UI 调节）自动补偿视差，并放开全幅面边缘、支持 `Num5` 自动回中与独立菜单 5 点校准（首次弹出 VR + 桌面中文确认窗，右上角静止 HUD 提示不遮挡 5 点）。
-* **解耦架构、零侵入**：C++ Layer 仅对 `DCS.exe` 生效（其他 VR 应用零开销透明直通），无需重编译或重启 DCS 即可实时调节稳像与吸附参数；可与 DCS 原生眼追 Quad-Views（动态注视点渲染）完美共存。
-* **现代化原生桌面 UI（`gpui-kit`）**：内置基于 [longbridge/gpui-kit](https://github.com/longbridge/gpui-kit)（Rust GPUI GPU 加速）的紧凑三标签页控制台（**总览与快捷键** / **3D 座舱吸附** / **稳像与高级**），支持自定义可拖动标题栏、明暗主题切换、Windows 单实例互斥锁（重复打开自动前置已有窗口）、一键安装/卸载 DCS Hook 与参数实时持久化。
-* **键鼠 + HOTAS 外设独立双快捷键（启停 & 5 点校准，屏蔽常按拨片）**：
-  * **一键启用/暂停**（键鼠默认 `Ctrl + Alt + V`）与 **5 点自动校准**（键鼠默认 `Ctrl + Shift + C`）均支持 **键鼠快捷键**（单键/组合键/鼠标中键或侧键）与 **DirectInput8 128 键摇杆/油门按键** 分别独立录制、同时生效。
-  * 录制外设时采用 **150 ms 基线快照 + 上升沿检测（`false → true`）**，自动屏蔽油门/面板上持续处于闭合状态的物理拨片开关，避免录键时被常按开关刷屏干扰。
-* **3D 座舱开关磁吸（消除高速飞行 1 帧滞后）**：通过独立单文件 DCS GameGUI Lua Hook（`127.0.0.1:29778`，零修改现有脚本，支持一键卸载）将**上一帧机位姿态与当前帧相机对齐**（消除高速飞行约 2 米的 1 帧错位），把座舱 3D 开关投影到头显 `VIEW` 空间，带角度迟滞自动吸附并直接复用五点直校映射，零额外手调参数。
-* **四级座舱稳像管线**：
-  1. **眨眼前 45 ms 回溯冻结**：防止眨眼瞬间眼睑遮挡导致光标下跳；
-  2. **一欧元自适应低通滤波（One-Euro Filter）**：扫视跟手、凝视稳定；
-  3. **凝视磁吸死区迟滞**：盯住密集小开关时彻底消除微抖；
-  4. **智能物理鼠标让权与扫视接管**：挪动/点击物理鼠标时自动让权不拔河，停手后等视线转向新面板再自然接管。
-* **座舱 / 菜单双模式五点自动校准**：座舱内自动弹出 1.50 m 固定景深 VR 靶环；主菜单内首次校准时弹出 VR + 桌面中文确认弹窗（确认一次后不再重复提示），校准中右上角静止 HUD 提示全程避开十字 5 点，端到端拟合菜单画布比例，全程无需摘头显。
-* **双前端可选**：既可使用开箱即用的 Rust `gpui-kit` 原生桌面应用（`ui/`），也可直接运行零外部 `pip` 依赖的纯标准库 Python CLI（`run.py`）。
+> **免编译直接用（推荐）**：前往 [GitHub Releases](https://github.com/xxr0ss/pico-dcs-gaze/releases) 下载 `pico-dcs-gaze-v*-win64.zip` 便携包解压到固定目录（已预编译 `pico-dcs-gaze-ui.exe` 与 `XR_APILAYER_PICO_dcs_gaze.dll`，无需安装 Visual Studio / Rust / Python），执行一次 `openxr_layer\install_layer.ps1` 注册 Layer，然后双击运行 `pico-dcs-gaze-ui.exe` 即可。
+
+### 1. 切换 PICO Connect 为原生 OpenXR 运行时
+1. 头显端系统设置中开启 **眼动追踪** 并完成系统眼动校准。
+2. PC 端打开 **PICO Connect → 设置 → 实验室（Lab）**，将 **OpenXR 运行时** 切换为 **PICO 原生 OpenXR 运行时**（而非 SteamVR）。
+   > 切换后玩 DCS 无需再启动 SteamVR，并自动解锁原生 3D 眼追与 `XR_VARJO_quad_views` 动态注视点渲染。
+
+### 2. 注册 OpenXR API Layer（免管理员权限）
+在项目根目录的 PowerShell 中执行：
+
+```powershell
+# 便携包用户跳过此步；仅源码编译需要（自动通过 vswhere 查找 MSVC）：
+cmd /c "openxr_layer\build.bat"
+
+# 注册为当前用户（HKCU）隐式 OpenXR API Layer（无需管理员权限）
+powershell -ExecutionPolicy Bypass -File openxr_layer\install_layer.ps1
+```
+
+> 如需卸载 Layer，随时执行：`powershell -ExecutionPolicy Bypass -File openxr_layer\uninstall_layer.ps1`
+
+### 3. 配置 DCS World VR 设置
+1. **设置 → VR**：勾选 **`Use Mouse`（使用鼠标）**；建议勾选 `Quad-Views` 与 `Eye Gaze`。
+2. **设置 → 系统**：勾选 **`Cursor Confined to Game Window`（将鼠标限制在游戏窗口内）**。
+3. **控制 → UI Layer**：将摇杆/油门按键绑定到 **等同鼠标左键 / 右键 / 滚轮向前 / 滚轮向后**，以及 **重新居中 VR 头盔**（默认键盘 `Num5`）。
+
+### 4. 安装 DCS 同步 Hook（强烈推荐，用于 3D 吸附与菜单自动识别）
+在桌面 UI 的 **「3D 座舱吸附」** 标签页中一键安装/卸载，或执行：
+
+```powershell
+# 安装独立单文件 Hook 到 Saved Games\DCS\Scripts\Hooks\pico-dcs-gaze-cockpit.lua
+powershell -ExecutionPolicy Bypass -File dcs_hook\install_hook.ps1
+
+# 随时安全卸载（不影响 Tacview / SRS 等其他既有 Hook）
+powershell -ExecutionPolicy Bypass -File dcs_hook\uninstall_hook.ps1
+```
+
+将 `dcs-cockpit-controls/1` 格式的机型开关 JSON 放入 `./cockpits/` 目录即可自动加载（同时兼容扫描 `%LOCALAPPDATA%\DcsEyes\cockpits-defaults`）。
+
+### 5. 启动与五点校准
+
+* **桌面 UI（推荐）**：直接运行便携包里的 `pico-dcs-gaze-ui.exe`（源码编译可在 `ui/` 目录执行 `cargo run --release`，需 `rustc 1.91+`）。
+  1. 在 **「总览与快捷键」** 为 **一键启停**（默认 `Ctrl+Alt+V`）与 **5 点校准**（默认 `Ctrl+Shift+C`）分别录制键鼠或 HOTAS 按键。
+  2. 进入 **DCS 座舱**（先按 `Num5` 居中坐姿），触发 5 点校准后跟着头显内 1.5 m 黄色 `+` 靶环依次看 5 个点即可完成。
+  3. 在 **DCS 主菜单** 中也可触发一次独立的菜单 5 点校准（首次会弹出中文确认提示）。
+* **零依赖 Python CLI（可选）**：需 Python 3.10+（纯标准库、无需 `pip install`）：
+  ```powershell
+  python run.py --calibrate   # 首次校准
+  python run.py               # 日常运行
+  ```
+
+---
+
+## 快捷键与外设绑定
+
+辅助热键统一采用 `Ctrl + Shift + 字母`，避开 DCS 默认 `F1–F12` 视角切换键：
+
+| 快捷键 / 输入 | 功能 |
+| :--- | :--- |
+| **`Ctrl + Alt + V`** / **外设录制键**（UI 可自定义） | **一键启用 / 暂停眼追光标**（键鼠与 HOTAS 独立录制、同时生效） |
+| **`Ctrl + Shift + C`** / **外设录制键**（UI 可自定义） | **启动 / 取消五点自动校准**（座舱与菜单自动分模式；键鼠与 HOTAS 独立录制） |
+| `Ctrl + Shift + R` | 快速单点中心归零（头显佩戴略有偏移时使用） |
+| `Ctrl + Shift + L` | 开关凝视磁吸死区 |
+| `Ctrl + Shift + S` | 开关 3D 座舱开关吸附 |
+| `Ctrl + Shift + M` | 切换鼠标注入方式（`sendinput` ↔ `setcursorpos`） |
+| `Ctrl + Shift + E` | Python CLI (`run.py`) 下的暂停 / 恢复快捷键 |
+| `Ctrl + C` | 在终端退出 Python CLI |
+
+---
+
+## 实现原理与技术细节
+
+* **原生 OpenXR 3D 眼追（零漂移、零厂商 SDK）**
+  * 通过极薄的 C++ OpenXR API Layer 在 `DCS.exe` 同会话内读取 `XR_FB_eye_tracking_social`（并支持 `XR_VARJO_quad_views` 眼追中心兜底）、当帧精确 FOV 与 `LOCAL` 头显 6DoF 姿态，以 90 Hz 通过本地 UDP（`127.0.0.1:29777`）转发给控制端。
+  * 仅对 `DCS.exe` 激活（其他 VR 应用透明直通零开销），与 DCS 原生 Quad-Views 动态注视点渲染完美共存，调参无需重启 DCS。
+* **原生 OpenXR VR Overlay（1.50 m 固定景深靶环 + 轻量 HUD）**
+  * 在 `xrEndFrame` 通过 D3D11 `XrCompositionLayerQuad` 与无锁共享内存叠加透明图层。
+  * **座舱校准靶环**：1.50 m 固定景深明黄 `+` 配定位环与采集进度弧，彻底消除借用游戏光标在 0.5 m 座舱框与无穷远天空之间跳变导致的双眼聚散误差。
+  * **状态 HUD**：启停、单点归零、3D 吸附开关及菜单校准均有头显内即时浮窗反馈。
+* **主菜单 6DoF 3D 平面防回弹模式（自动切换）**
+  * 配合 Lua Hook 自动区分主菜单 / 暂停菜单与座舱（含多人禁导出服防误判）。
+  * 在菜单内融合 `LOCAL` 空间头显 **6DoF 旋转 + 平移位置** 做严格透视射线-平面求交（不用 `atan2`），转头与身体平移均能自动补偿视差（默认挂屏距离 `2.0 m` 可调）、放开边缘范围并随 `Num5` 自动回中。
+  * 首次菜单校准弹出 VR + 桌面中文确认窗（确认一次后不再重复提示），校准过程中右上角静止 HUD 提示全程避开 5 个十字校准点。
+* **3D 座舱开关磁吸（消除高速飞行 1 帧滞后）**
+  * 独立单文件 DCS GameGUI Lua Hook（`127.0.0.1:29778`，一键安装/卸载、零侵入现有脚本）缓存上一帧机位姿态并与当前帧相机对齐，消除高速飞行约 2 m 的 1 帧位置滞后。
+  * 带角度迟滞自动吸附座舱 3D 开关，按住鼠标键或眨眼时保持吸附锁定不回弹，直接复用五点直校映射。
+* **四级座舱稳像 & 物理鼠标智能让权**
+  * **眨眼前 45 ms 回溯冻结** → **One-Euro 自适应低通滤波** → **凝视磁吸死区迟滞** → **物理鼠标让权与扫视接管**（挪动/点击物理鼠标立刻让权不拔河，停手后视线转向新面板再自然接管）。
+* **现代化原生桌面 UI & 外设录键防误触**
+  * 基于 [longbridge/gpui-kit](https://github.com/longbridge/gpui-kit)（Rust GPUI GPU 加速），紧凑三标签页布局，支持明暗主题切换、Windows 单实例互斥锁（重复打开自动前置已有窗口）。
+  * 启停与校准均支持 **键鼠** + **DirectInput8 128 键外设** 独立双录制；外设录键采用 **150 ms 基线快照 + 上升沿捕获**，自动屏蔽油门/面板上的常按物理拨片开关。
 
 ---
 
@@ -41,7 +121,7 @@ PICO Space Pro (PICO OS 6) / OpenXR Eye-Tracking Headset
   ▼
 DCS.exe (OpenXR Focused Session + Native Quad-Views)
   │  ├─ Hooked by: XR_APILAYER_PICO_dcs_gaze.dll (pure OpenXR ABI + D3D11 Quad Overlay)
-  │  │    ├─ 108-byte UDP v2 ("PXEY") -> 127.0.0.1:29777 @ 90 Hz (3D Gaze + FOV + LOCAL Head Pose)
+  │  │    ├─ 108-byte UDP v2 ("PXEY") -> 127.0.0.1:29777 @ 90 Hz (3D Gaze + FOV + LOCAL 6DoF Head Pose)
   │  │    └─ Shared Memory ("Local\PicoDcsGazeOverlayV1") <- Rust VR HUD & 1.5 m Calibration Target
   │  └─ DCS GameGUI Lua Hook: pico-dcs-gaze-cockpit.lua (MENU / PAUSED / COCKPIT + 1-frame pose)
   │       └─ Tab-separated UDP ("PXC1") -> 127.0.0.1:29778
@@ -54,96 +134,6 @@ GPUI-Kit Native Desktop UI + 90 Hz Rust Engine (ui/)   OR   Python CLI (run.py)
   ├─ Continuous Physical Mouse Yield & Saccade Reclaim
   └─ High-DPI / Multi-Monitor SendInput -> DCS Client Window
 ```
-
----
-
-## 快速开始
-
-> **免编译直接用（推荐）**：前往 [GitHub Releases](https://github.com/xxr0ss/pico-dcs-gaze/releases) 下载 `pico-dcs-gaze-v*-win64.zip` 便携包解压到固定目录（已预编译 `pico-dcs-gaze-ui.exe` 与 `XR_APILAYER_PICO_dcs_gaze.dll`，无需安装 Visual Studio / Rust / Python），只需执行一次 `openxr_layer\install_layer.ps1` 注册 Layer，然后双击运行 `pico-dcs-gaze-ui.exe` 即可。
-
-### 1. 环境准备（仅源码编译需要）
-* **系统**：Windows 10 / 11 x64
-* **串流软件**：PICO Connect（支持 PICO Space Pro 原生 OpenXR 运行时的版本）
-* **C++ 编译工具**（首次编译 OpenXR Layer DLL 需要）：Visual Studio 2019/2022（勾选“使用 C++ 的桌面开发”或 Build Tools）
-* **运行前端二选一**：
-  * **Rust 原生桌面 UI（推荐）**：Rust `stable-x86_64-pc-windows-msvc` 工具链（`rustc 1.91+`）
-  * **Python 命令行**：Python 3.10+（纯标准库，无需 `pip install`）
-
-### 2. 切换 PICO Connect 为原生 OpenXR 运行时
-1. 头显端系统设置中开启 **眼动追踪** 并完成系统眼动校准。
-2. 在 PC 端 **PICO Connect → 设置 → 实验室（Lab）** 中，将 **OpenXR 运行时** 切换为 **PICO 原生 OpenXR 运行时**（而非 SteamVR）。
-   > 切换后玩 DCS 无需再启动 SteamVR，并自动解锁原生 3D 眼追与 `XR_VARJO_quad_views` 眼追注视点渲染。
-
-### 3. 编译并注册 OpenXR API Layer（免管理员权限）
-在项目根目录的 PowerShell 中执行：
-
-```powershell
-# 1. 编译 64 位 OpenXR API Layer DLL（自动通过 vswhere 查找 MSVC）
-cmd /c "openxr_layer\build.bat"
-
-# 2. 注册为当前用户（HKCU）隐式 OpenXR API Layer（无需管理员权限）
-powershell -ExecutionPolicy Bypass -File openxr_layer\install_layer.ps1
-```
-
-> 如需卸载 Layer，随时执行：
-> ```powershell
-> powershell -ExecutionPolicy Bypass -File openxr_layer\uninstall_layer.ps1
-> ```
-
-### 4. 配置 DCS World VR 设置
-1. **设置 → VR**：勾选 **`Use Mouse`（使用鼠标）**；建议勾选 `Quad-Views` 与 `Eye Gaze`。
-2. **设置 → 系统**：勾选 **`Cursor Confined to Game Window`（将鼠标限制在游戏窗口内）**。
-3. **控制 → UI Layer**：将摇杆/油门按键绑定到 **等同鼠标左键 / 右键 / 滚轮向前 / 滚轮向后**，以及 **重新居中 VR 头盔**（默认键盘 `Num5`）。
-
-### 5. 安装 3D 座舱开关吸附 Hook（可选，推荐）
-可以在 Rust 桌面 UI 的 **「3D 座舱吸附」** 标签页中一键安装/卸载，或在 PowerShell 执行：
-
-```powershell
-# 安装独立单文件 Hook 到 Saved Games\DCS\Scripts\Hooks\pico-dcs-gaze-cockpit.lua
-powershell -ExecutionPolicy Bypass -File dcs_hook\install_hook.ps1
-
-# 随时安全卸载（不影响 Tacview / SRS 等其他既有 Hook）
-powershell -ExecutionPolicy Bypass -File dcs_hook\uninstall_hook.ps1
-```
-
-将 `dcs-cockpit-controls/1` 格式的机型开关 JSON 放入 `./cockpits/` 目录即可自动加载（程序同时兼容扫描 `%LOCALAPPDATA%\DcsEyes\cockpits-defaults`）。
-
-### 6. 启动与座舱内校准
-
-#### 方式 A：启动现代化 GPUI-Kit 原生桌面 UI（推荐）
-```powershell
-cd ui
-cargo run --release
-```
-（编译产物位于 `ui\target\release\pico-dcs-gaze-ui.exe`。）
-1. 在 **「总览与快捷键」** 中可为 **一键启用/暂停**（默认 `Ctrl+Alt+V`）和 **5 点自动校准**（默认 `Ctrl+Shift+C`）分别录制键鼠快捷键与摇杆/油门按键（自动屏蔽常按拨片开关）。
-2. 启动 **DCS World VR** 并进入任意飞机座舱（先按 `Num5` 居中坐姿高度）。
-3. 点击顶部 **「5 点校准」** 或直接在座舱内触发校准快捷键，听到提示音后依次注视 DCS 视野中央甜点区出现的 5 个 `+` 准星（正中 → 左 → 右 → 上 → 下），约 10 秒完成自动校准并自动保存至 `config.json`。
-
-#### 方式 B：直接运行零依赖 Python 命令行
-1. 启动 **DCS World VR** 并进入任意飞机座舱（先按 `Num5` 居中坐姿高度）。
-2. 在 PowerShell 运行：
-   ```powershell
-   python run.py --calibrate
-   ```
-3. 切回 DCS 窗口完成 10 秒 5 点校准。之后每次启动直接运行 `python run.py` 即可。
-
----
-
-## 座舱内快捷键与外设绑定
-
-辅助功能热键统一采用 `Ctrl + Shift + 字母`，避开 DCS 默认 `F1–F12` 视角切换键：
-
-| 快捷键 / 输入 | 功能 |
-| :--- | :--- |
-| **`Ctrl + Alt + V`** / **外设录制键**（UI 可自定义） | **一键启用 / 暂停眼追光标**（键鼠与 HOTAS 独立录制、同时生效） |
-| **`Ctrl + Shift + C`** / **外设录制键**（UI 可自定义） | **启动 / 取消 10 秒五点自动校准**（需在座舱内执行；键鼠与 HOTAS 独立录制、同时生效） |
-| `Ctrl + Shift + R` | 快速单点中心归零（头显佩戴略有偏移时使用） |
-| `Ctrl + Shift + L` | 开关凝视磁吸死区 |
-| `Ctrl + Shift + S` | 开关 3D 座舱开关吸附 |
-| `Ctrl + Shift + M` | 切换鼠标注入方式（`sendinput` ↔ `setcursorpos`） |
-| `Ctrl + Shift + E` | Python CLI (`run.py`) 下的暂停 / 恢复快捷键 |
-| `Ctrl + C` | 在终端退出 Python CLI |
 
 ---
 
@@ -160,7 +150,7 @@ cargo run --release
 3. **`PicoStreaming-OpenXR` 中 `xrGetEyeGazesFB` 的 `+Z` 轴翻转坑**
    * 实测在 `PicoStreaming-OpenXR` 运行时下，`xrGetEyeGazesFB` 返回的视线姿态在标准 `-Z` 前向四元数旋转下指向 `+Z`（Z 轴反了 180°），而 `+X`（右）与 `+Y`（上）符号保持正确。
    * 在 [openxr_layer/layer.cpp](openxr_layer/layer.cpp) 中通过 `std::fabs(gz)` 取前向分量，可以同时兼容标准 `-Z` 和 `+Z` 两类 OpenXR 运行时。
-4. **DCS VR 主菜单与座舱的光标坐标系差异（及 3D 平面射线求交解法）**
+4. **DCS VR 主菜单与座舱的光标坐标系差异（及 6DoF 平面射线求交解法）**
    * 在**座舱**里，DCS 的 VR 光标中心 `(0.5, 0.5)` 随头部转动（`VIEW` 空间）；但在**主菜单 / 暂停菜单**里，UI 画布钉死在 3D 世界（`LOCAL` 空间）中不随头动，且比例接近 16:9 平面。
    * 如果菜单里只看眼球相对头部的偏角，转头看向右下角按钮时眼球会相对头部回正到 0°，光标反而会往菜单中心回缩；而用 `atan2 / FOV` 球面等距角映射又会在平面菜单边缘引入明显畸变。
    * [ui/src/menu_plane.rs](ui/src/menu_plane.rs) 在检测到 `MENU / PAUSED` 时，将校准后的 3D 眼追射线结合头显 `LOCAL` **6DoF 姿态与位置** 转入世界空间，再与竖直锚定的虚拟菜单平面（可调挂屏距离 `menu_distance_m`，默认 `2.0 m`）做严格透视射线-平面求交（`hit_x / D, hit_y / D`），同时放开菜单边缘范围并随 `Num5` 自动回中，做到转头、身体平移与动眼完全一致、边缘不畸变。
@@ -193,16 +183,16 @@ pico-dcs-gaze/
 │   ├── build.rs                                 # Windows 图标资源（整数 ID 1）与版本信息嵌入
 │   ├── assets/                                  # 多分辨率 app.ico 与标题栏图标 app-icon.png
 │   └── src/
-│       ├── main.rs                              # GPUI-Kit 窗口入口（TitleBar 窗口选项与主题初始化）
+│       ├── main.rs                              # GPUI-Kit 窗口入口（单实例互斥锁 + TitleBar 初始化）
 │       ├── app_view.rs                          # 三标签页仪表盘 UI（总览与快捷键 / 3D座舱吸附 / 稳像与高级）
 │       ├── engine.rs                            # 90 Hz 后台引擎线程（OpenXR UDP v2 + DCS 座舱 UDP + 状态机）
-│       ├── vr_overlay.rs                        # 无锁共享内存 VR Quad Overlay 渲染器（1.5 m 靶环 + HUD 提示）
-│       ├── menu_plane.rs                        # 主菜单 LOCAL 空间 3D 平面透视射线求交（转头防回弹）
+│       ├── vr_overlay.rs                        # 无锁共享内存 VR Quad Overlay（1.5 m 靶环 + 中文确认窗 + HUD）
+│       ├── menu_plane.rs                        # 主菜单 LOCAL 空间 6DoF 3D 平面透视射线求交（防回弹 + 平移补偿）
 │       ├── input_bind.rs                        # 键鼠与 DirectInput8 128 键外设独立录制（含常按拨片基线屏蔽）
 │       ├── cockpit_snap.rs                      # 3D 座舱开关投影与角度迟滞吸附
 │       ├── gaze_filter.rs                       # 四级稳像管线与座舱/菜单双五点直校求解器
 │       ├── config.rs                            # 与 Python 共用的 config.json 读写与快捷键/菜单配置
-│       └── win32.rs                             # Win32 高 DPI 光标注入、全局热键与 DCS Hook 安装/卸载
+│       └── win32.rs                             # Win32 单实例互斥锁、高 DPI 光标注入、热键与 Hook 安装/卸载
 ├── dcs_hook/
 │   ├── pico-dcs-gaze-cockpit.lua                # 独立 DCS GameGUI Hook（1 帧对齐机位/相机 UDP 29778）
 │   ├── install_hook.ps1                         # 一键安装到 Saved Games\DCS\Scripts\Hooks
