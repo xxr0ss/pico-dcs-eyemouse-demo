@@ -10,13 +10,17 @@ use gpui_kit::component::theme::{ActiveTheme as _, Theme, ThemeMode};
 use gpui_kit::component::{IconName, Sizable as _, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::sync::Arc;
 use std::time::Duration;
+
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/app-icon.png");
 
 pub struct PicoDcsGazeApp {
     shared: SharedState,
     snapshot: TelemetrySnapshot,
     config: AppConfig,
     active_tab: usize,
+    app_icon: Arc<Image>,
 }
 
 impl PicoDcsGazeApp {
@@ -53,6 +57,7 @@ impl PicoDcsGazeApp {
             snapshot,
             config,
             active_tab: 0,
+            app_icon: Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON_PNG.to_vec())),
         }
     }
 
@@ -113,7 +118,12 @@ impl PicoDcsGazeApp {
                         .min_w_0()
                         .overflow_hidden()
                         .items_center()
-                        .gap_2p5()
+                        .gap_2()
+                        .child(
+                            img(self.app_icon.clone())
+                                .size(px(18.0))
+                                .flex_shrink_0(),
+                        )
                         .child(
                             div()
                                 .flex_shrink_0()
