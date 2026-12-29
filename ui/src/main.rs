@@ -15,8 +15,14 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::*;
 
+const SINGLE_INSTANCE_MUTEX: &str = "Local\\PicoDcsGazeUiSingleInstanceV1";
+
 fn main() {
     win32::enable_dpi_awareness();
+    let Some(_instance_guard) = win32::SingleInstanceGuard::acquire(SINGLE_INSTANCE_MUTEX) else {
+        win32::focus_existing_instance();
+        return;
+    };
     let shared = engine::start_engine();
 
     gpui_kit::application()

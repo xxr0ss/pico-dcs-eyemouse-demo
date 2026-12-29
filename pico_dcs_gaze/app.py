@@ -233,6 +233,8 @@ def run_app(
     pending_auto_calib = auto_calibrate
     saved_lock_enter = cfg.lock_enter_radius if cfg.lock_enter_radius > 0 else 0.006
     last_injected_px: tuple[int, int] | None = None
+    last_final_uv = (0.5, 0.5)
+    last_snap_res = SnapResult()
     mouse_owned = False
     mouse_last_active_t = 0.0
     mouse_last_pos = (0, 0)
@@ -372,18 +374,28 @@ def run_app(
             btn_held = cfg.freeze_on_mouse_buttons and is_mouse_button_held()
             stab = stabilizer.update(sample, external_freeze=btn_held)
 
-            snap_res = SnapResult()
-            if isinstance(receiver, LayerUdpReceiver) and not stab.blink_frozen and not stab.button_frozen:
-                half_tx = receiver.last_half_tan_x
-                half_ty = receiver.last_half_tan_y
-                gaze_tx = (sample.raw_x - cfg.zero_x) * half_tx
-                gaze_ty = -(sample.raw_y - cfg.zero_y) * half_ty
-                snap_res = snapper.evaluate(gaze_tx, gaze_ty, enabled=cfg.cockpit_snap_enabled, now_s=now)
-                if snap_res.snapped:
-                    snap_raw_x = (snap_res.snap_tx / half_tx) + cfg.zero_x
-                    snap_raw_y = (-snap_res.snap_ty / half_ty) + cfg.zero_y
-                    su, sv = stabilizer.map_raw_to_uv(snap_raw_x, snap_raw_y)
-                    stab.u, stab.v = su, sv
+            if stab.button_frozen:
+                stab.u, stab.v = last_final_uv
+                snap_res = last_snap_res
+            elif stab.blink_frozen:
+                if last_snap_res.snapped:
+                    stab.u, stab.v = last_final_uv
+                snap_res = last_snap_res
+            else:
+                snap_res = SnapResult()
+                if isinstance(receiver, LayerUdpReceiver):
+                    half_tx = receiver.last_half_tan_x
+                    half_ty = receiver.last_half_tan_y
+                    gaze_tx = (sample.raw_x - cfg.zero_x) * half_tx
+                    gaze_ty = -(sample.raw_y - cfg.zero_y) * half_ty
+                    snap_res = snapper.evaluate(gaze_tx, gaze_ty, enabled=cfg.cockpit_snap_enabled, now_s=now)
+                    if snap_res.snapped:
+                        snap_raw_x = (snap_res.snap_tx / half_tx) + cfg.zero_x
+                        snap_raw_y = (-snap_res.snap_ty / half_ty) + cfg.zero_y
+                        su, sv = stabilizer.map_raw_to_uv(snap_raw_x, snap_raw_y)
+                        stab.u, stab.v = su, sv
+            last_final_uv = (stab.u, stab.v)
+            last_snap_res = snap_res
 
             # 6. Smart physical mouse coexistence (continuous activity tracking + saccade reclaim)
             if not paused and target_rect is not None:
@@ -438,7 +450,7 @@ def run_app(
                 elif stab.fixation_locked:
                     status_tag = "LOCKED"
 
-                if not dry_run:
+                if not dry_run and not stab.button_frozen:
                     move_cursor(px, py, mode=cfg.injection_mode)
                     last_injected_px = (px, py)
 

@@ -46,5 +46,6 @@
   "menu_scale_left": 0.62,
   "menu_scale_right": 0.62,
   "menu_scale_up": 0.82,
-  "menu_scale_down": 0.82
+  "menu_scale_down": 0.82,
+  "menu_calib_notice_acknowledged": false
 }

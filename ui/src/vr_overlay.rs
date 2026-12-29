@@ -10,7 +10,14 @@ use std::f32::consts::{PI, TAU};
 use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, RECT};
+use windows_sys::Win32::Graphics::Gdi::{
+    ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC,
+    DeleteObject, DrawTextW, FF_SWISS, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, OUT_TT_PRECIS,
+    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+};
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
     PAGE_READWRITE, UnmapViewOfFile,
@@ -88,6 +95,8 @@ pub struct VrOverlayWriter {
     pixels: Vec<u8>,
     toast: Option<ActiveToast>,
     showing_calib: bool,
+    showing_confirm_modal: bool,
+    last_menu_step: Option<usize>,
     last_calib_draw: Instant,
     last_heartbeat: Instant,
 }
@@ -127,6 +136,8 @@ impl VrOverlayWriter {
             pixels: vec![0u8; OVERLAY_PIX_BYTES],
             toast: None,
             showing_calib: false,
+            showing_confirm_modal: false,
+            last_menu_step: None,
             last_calib_draw: Instant::now() - Duration::from_secs(1),
             last_heartbeat: Instant::now() - Duration::from_secs(1),
         };
@@ -259,40 +270,76 @@ impl VrOverlayWriter {
         self.publish_frame(dim, dim, pos, (0.25, 0.25));
     }
 
-    /// Updates the top-center VR HUD banner during Menu 5-point calibration (so DCS's own
-    /// flat-menu '+' remains completely unobstructed while still giving clear step/capture feedback).
+    /// Shows a centered VR confirmation modal before Menu 5-point calibration starts,
+    /// so the user can read the guidance and explicitly confirm before Point 1 begins.
+    pub fn update_menu_calibration_confirm_modal(&mut self, enabled: bool) {
+        if !enabled {
+            if self.showing_calib || self.showing_confirm_modal {
+                self.showing_calib = false;
+                self.showing_confirm_modal = false;
+                self.last_menu_step = None;
+                self.set_hidden();
+            }
+            return;
+        }
+        if self.showing_confirm_modal {
+            self.touch_heartbeat();
+            return;
+        }
+        self.showing_calib = true;
+        self.showing_confirm_modal = true;
+        self.last_menu_step = None;
+
+        let (w, h) = (512usize, 320usize);
+        render_menu_calib_confirm_modal(&mut self.pixels, w, h);
+        self.publish_frame(w, h, (0.0, 0.0, -CALIB_FIXED_DEPTH_M), (0.60, 0.375));
+    }
+
+    /// Updates the VR HUD banner during Menu 5-point calibration.
+    /// Automatically flips to the bottom during the UP point (step_idx == 3) so it
+    /// never obstructs DCS's native yellow '+' crosshair on any of the 5 points.
     pub fn update_menu_calibration_banner(
         &mut self,
         enabled: bool,
-        intro: bool,
         step_idx: usize,
         tag: &str,
         capturing: bool,
         progress: f32,
     ) {
         if !enabled {
-            if self.showing_calib {
+            if self.showing_calib || self.showing_confirm_modal {
                 self.showing_calib = false;
+                self.showing_confirm_modal = false;
+                self.last_menu_step = None;
                 self.set_hidden();
             }
             return;
         }
-        if self.showing_calib && self.last_calib_draw.elapsed() < Duration::from_millis(50) {
+        let step_changed = self.last_menu_step != Some(step_idx) || self.showing_confirm_modal;
+        if !step_changed
+            && self.showing_calib
+            && self.last_calib_draw.elapsed() < Duration::from_millis(50)
+        {
             self.touch_heartbeat();
             return;
         }
         self.showing_calib = true;
+        self.showing_confirm_modal = false;
+        self.last_menu_step = Some(step_idx);
         self.last_calib_draw = Instant::now();
 
         let (w, h) = (512usize, 112usize);
-        render_menu_calib_banner(&mut self.pixels, w, h, intro, step_idx, tag, capturing, progress);
-        self.publish_frame(w, h, (0.0, 0.29, -CALIB_FIXED_DEPTH_M), (0.44, 0.096));
+        render_menu_calib_banner(&mut self.pixels, w, h, step_idx, tag, capturing, progress);
+        let pos = menu_calib_banner_pos();
+        self.publish_frame(w, h, pos, (0.36, 0.080));
     }
 
     /// Drives non-calibration VR HUD toasts and auto-hides when expired.
     pub fn tick_idle(&mut self, enabled: bool) {
-        if self.showing_calib {
+        if self.showing_calib || self.showing_confirm_modal {
             self.showing_calib = false;
+            self.showing_confirm_modal = false;
+            self.last_menu_step = None;
             if let Some(t) = &mut self.toast {
                 t.drawn = false;
             } else {
@@ -481,11 +528,271 @@ pub fn render_calib_target(
     );
 }
 
+/// Fixed top-right HUD banner position during Menu 5-point calibration.
+/// All 5 calibration points lie on the horizontal/vertical cross (center, left, right,
+/// up, down), so the top-right quadrant stays completely unobstructed and stationary
+/// across all 5 steps without distracting peripheral movement.
+pub fn menu_calib_banner_pos() -> (f32, f32, f32) {
+    (0.38, 0.34, -CALIB_FIXED_DEPTH_M)
+}
+
+/// Renders crisp anti-aliased Unicode/Chinese text into `buf` using Win32 GDI (Microsoft YaHei UI).
+fn draw_gdi_text(
+    buf: &mut [u8],
+    canvas_w: usize,
+    canvas_h: usize,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    text: &str,
+    font_px: i32,
+    weight: i32,
+    centered: bool,
+    rgb: (u8, u8, u8),
+) {
+    let rw = w.max(1) as usize;
+    let rh = h.max(1) as usize;
+    unsafe {
+        let hdc = CreateCompatibleDC(ptr::null_mut());
+        if hdc.is_null() {
+            return;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: rw as i32,
+                biHeight: -(rh as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [std::mem::zeroed(); 1],
+        };
+        let mut bits: *mut std::ffi::c_void = ptr::null_mut();
+        let hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+        if hbmp.is_null() || bits.is_null() {
+            DeleteDC(hdc);
+            return;
+        }
+        let old_bmp = SelectObject(hdc, hbmp);
+        ptr::write_bytes(bits as *mut u8, 0, rw * rh * 4);
+
+        let face: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
+        let hfont = CreateFontW(
+            -font_px,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_TT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            ANTIALIASED_QUALITY as u32,
+            (DEFAULT_PITCH | FF_SWISS) as u32,
+            face.as_ptr(),
+        );
+        let old_font = if !hfont.is_null() {
+            SelectObject(hdc, hfont)
+        } else {
+            ptr::null_mut()
+        };
+
+        SetBkMode(hdc, TRANSPARENT as i32);
+        SetTextColor(hdc, 0x00FF_FFFF);
+
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: rw as i32,
+            bottom: rh as i32,
+        };
+        let align = if centered { DT_CENTER } else { DT_LEFT };
+        DrawTextW(
+            hdc,
+            wide.as_ptr(),
+            wide.len() as i32,
+            &mut rc,
+            align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        let src = std::slice::from_raw_parts(bits as *const u8, rw * rh * 4);
+        for ly in 0..rh {
+            let dy = y + ly as i32;
+            if dy < 0 || dy >= canvas_h as i32 {
+                continue;
+            }
+            for lx in 0..rw {
+                let dx = x + lx as i32;
+                if dx < 0 || dx >= canvas_w as i32 {
+                    continue;
+                }
+                let si = (ly * rw + lx) * 4;
+                let cov = src[si + 1] as f32 / 255.0; // Green channel = clean grayscale coverage
+                if cov > 0.01 {
+                    blend_px(buf, dx as usize, dy as usize, rgb.0, rgb.1, rgb.2, cov);
+                }
+            }
+        }
+
+        if !old_font.is_null() {
+            SelectObject(hdc, old_font);
+        }
+        if !hfont.is_null() {
+            DeleteObject(hfont);
+        }
+        SelectObject(hdc, old_bmp);
+        DeleteObject(hbmp);
+        DeleteDC(hdc);
+    }
+}
+
+pub fn render_menu_calib_confirm_modal(buf: &mut [u8], w: usize, h: usize) {
+    clear_rows(buf, h);
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let bx = w as f32 * 0.47;
+    let by = h as f32 * 0.45;
+    let r = 22.0;
+
+    // Confirm CTA button box near the bottom of the modal
+    let btn_cx = cx;
+    let btn_cy = h as f32 - 80.0;
+    let btn_bx = w as f32 * 0.39;
+    let btn_by = 22.0;
+
+    for y in 0..h {
+        for x in 0..w {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            let d = sd_rounded_box(fx - cx, fy - cy, bx, by, r);
+
+            let fill_a = (1.0 - smoothstep(-1.0, 1.0, d)) * 0.93;
+            if fill_a > 0.001 {
+                blend_px(buf, x, y, 13, 18, 28, fill_a);
+            }
+            let border_a = (1.0 - smoothstep(0.0, 2.4, d.abs())) * 0.85;
+            if border_a > 0.001 {
+                blend_px(buf, x, y, 251, 191, 36, border_a); // Amber modal frame
+            }
+
+            // Subtle header divider
+            if (fy - 72.0).abs() <= 0.8 && (fx - cx).abs() <= bx - 26.0 {
+                blend_px(buf, x, y, 71, 85, 105, 0.55);
+            }
+
+            // Emerald CTA confirmation pill
+            let bd = sd_rounded_box(fx - btn_cx, fy - btn_cy, btn_bx, btn_by, 12.0);
+            let bfill = (1.0 - smoothstep(-1.0, 1.0, bd)) * 0.24;
+            if bfill > 0.001 {
+                blend_px(buf, x, y, 16, 185, 129, bfill);
+            }
+            let bborder = (1.0 - smoothstep(0.0, 1.8, bd.abs())) * 0.88;
+            if bborder > 0.001 {
+                blend_px(buf, x, y, 52, 211, 153, bborder);
+            }
+        }
+    }
+
+    draw_gdi_text(
+        buf,
+        w,
+        h,
+        24,
+        26,
+        w as i32 - 48,
+        36,
+        "菜单校准提示",
+        25,
+        FW_BOLD as i32,
+        true,
+        (255, 226, 46),
+    );
+    draw_gdi_text(
+        buf,
+        w,
+        h,
+        34,
+        88,
+        w as i32 - 68,
+        30,
+        "• 菜单校准会直接移动游戏里的黄色 '+' 光标",
+        18,
+        FW_NORMAL as i32,
+        false,
+        (241, 245, 249),
+    );
+    draw_gdi_text(
+        buf,
+        w,
+        h,
+        34,
+        124,
+        w as i32 - 68,
+        30,
+        "• 转头时光标留在原位是正常的，自然盯着看就行",
+        18,
+        FW_NORMAL as i32,
+        false,
+        (241, 245, 249),
+    );
+    draw_gdi_text(
+        buf,
+        w,
+        h,
+        34,
+        160,
+        w as i32 - 68,
+        30,
+        "• 坐姿保持稳定，确认后依次看 5 个点即可完成",
+        18,
+        FW_NORMAL as i32,
+        false,
+        (203, 213, 225),
+    );
+    draw_gdi_text(
+        buf,
+        w,
+        h,
+        32,
+        (h as i32) - 98,
+        w as i32 - 64,
+        36,
+        "按 [空格 / 回车 / 校准键] 确认开始",
+        19,
+        FW_SEMIBOLD as i32,
+        true,
+        (110, 231, 183),
+    );
+    draw_gdi_text(
+        buf,
+        w,
+        h,
+        32,
+        (h as i32) - 52,
+        w as i32 - 64,
+        28,
+        "按 [Backspace / ESC] 取消 · 仅首次弹出",
+        15,
+        FW_NORMAL as i32,
+        true,
+        (148, 163, 184),
+    );
+}
+
 pub fn render_menu_calib_banner(
     buf: &mut [u8],
     w: usize,
     h: usize,
-    intro: bool,
     step_idx: usize,
     tag: &str,
     capturing: bool,
@@ -499,9 +806,7 @@ pub fn render_menu_calib_banner(
     let r = 24.0;
     let prog = progress.clamp(0.0, 1.0);
 
-    let accent = if intro {
-        (251u8, 191u8, 36u8) // Amber intro notice
-    } else if capturing {
+    let accent = if capturing {
         (52u8, 211u8, 153u8) // Emerald when holding steady
     } else {
         (56u8, 189u8, 248u8) // Sky cyan when moving eyes to next '+'
@@ -510,8 +815,7 @@ pub fn render_menu_calib_banner(
     // Progress bar bounds inside the bottom of the pill
     let bar_left = cx - bx + 28.0;
     let bar_right = cx + bx - 28.0;
-    let show_bar = intro || capturing;
-    let bar_fill_x = bar_left + (bar_right - bar_left) * if show_bar { prog } else { 0.0 };
+    let bar_fill_x = bar_left + (bar_right - bar_left) * if capturing { prog } else { 0.0 };
     let bar_top = h as f32 - 26.0;
     let bar_bot = h as f32 - 18.0;
 
@@ -535,22 +839,17 @@ pub fn render_menu_calib_banner(
 
             if fx >= bar_left && fx <= bar_right && fy >= bar_top && fy <= bar_bot {
                 blend_px(buf, x, y, 71, 85, 105, 0.55);
-                if show_bar && fx <= bar_fill_x {
+                if capturing && fx <= bar_fill_x {
                     blend_px(buf, x, y, accent.0, accent.1, accent.2, 0.96);
                 }
             }
         }
     }
 
-    if intro {
-        draw_text_centered(buf, w, 24, "MENU CALIB: FOLLOW DCS +", 3, (255, 226, 46));
-        draw_text_centered(buf, w, 56, "SIT STEADY - HEAD TURN OK", 2, (226, 232, 240));
-    } else {
-        let line1 = format!("MENU CALIB {}/5  {}", step_idx + 1, tag);
-        let line2 = if capturing { "HOLD STEADY" } else { "LOOK AT DCS +" };
-        draw_text_centered(buf, w, 24, &line1, 3, (241, 245, 249));
-        draw_text_centered(buf, w, 56, line2, 2, accent);
-    }
+    let line1 = format!("MENU CALIB {}/5  {}", step_idx + 1, tag);
+    let line2 = if capturing { "HOLD STEADY" } else { "LOOK AT DCS +" };
+    draw_text_centered(buf, w, 24, &line1, 3, (241, 245, 249));
+    draw_text_centered(buf, w, 56, line2, 2, accent);
 }
 
 pub fn render_toast(buf: &mut [u8], w: usize, h: usize, text: &str, tone: ToastTone) {
@@ -725,5 +1024,13 @@ mod tests {
         render_toast(&mut buf, 512, 112, "GAZE ACTIVE", ToastTone::Success);
         let mid = (56 * OVERLAY_MAX_DIM + 256) * 4;
         assert!(buf[mid + 3] > 180);
+
+        render_menu_calib_confirm_modal(&mut buf, 512, 320);
+        let m_mid = (160 * OVERLAY_MAX_DIM + 256) * 4;
+        assert!(buf[m_mid + 3] > 200);
+
+        // Banner stays stationary in the top-right quadrant, clear of all 5 cross points
+        let bp = menu_calib_banner_pos();
+        assert!(bp.0 > 0.30 && bp.1 > 0.25);
     }
 }

@@ -1337,6 +1337,74 @@ impl PicoDcsGazeApp {
                     ),
             )
     }
+    fn render_menu_calib_confirm_modal(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x000000b8))
+            .p_4()
+            .child(
+                v_flex()
+                    .w(px(460.0))
+                    .max_w_full()
+                    .p_5()
+                    .gap_3()
+                    .rounded_2xl()
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(rgb(0xfbbf24))
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xfde047))
+                            .child("菜单校准提示"),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("• 菜单校准会直接移动游戏里的黄色 '+' 光标。")
+                            .child("• 转头时光标留在原位是正常的，自然盯着看就行。")
+                            .child("• 坐姿保持稳定，确认后依次看 5 个点即可完成。")
+                            .child(
+                                div()
+                                    .pt_1()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("在头显内按 [空格 / 回车 / 校准快捷键] 确认开始，按 [Backspace / ESC] 取消（仅首次弹出）。"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .pt_1()
+                            .gap_2()
+                            .justify_end()
+                            .child(
+                                Button::new("btn-modal-calib-cancel")
+                                    .outline()
+                                    .small()
+                                    .label("取消")
+                                    .on_click(cx.listener(|view, _, _, _| {
+                                        view.send_cmd(EngineCommand::CancelCalibrate);
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-modal-calib-confirm")
+                                    .primary()
+                                    .small()
+                                    .label("确认开始校准")
+                                    .on_click(cx.listener(|view, _, _, _| {
+                                        view.send_cmd(EngineCommand::ConfirmCalibrate);
+                                    })),
+                            ),
+                    ),
+            )
+    }
 }
 
 impl Render for PicoDcsGazeApp {
@@ -1348,6 +1416,7 @@ impl Render for PicoDcsGazeApp {
         };
 
         v_flex()
+            .relative()
             .size_full()
             .min_w_0()
             .bg(cx.theme().background)
@@ -1364,5 +1433,8 @@ impl Render for PicoDcsGazeApp {
                     .child(div().w_full().min_w_0().px_4().py_3p5().child(content)),
             )
             .child(self.render_footer(cx))
+            .when(self.snapshot.calib_awaiting_confirm, |this| {
+                this.child(self.render_menu_calib_confirm_modal(cx))
+            })
     }
 }

@@ -417,8 +417,8 @@ pub fn solve_five_point_calibration(samples: &[(f32, f32); 5]) -> Result<SolvedC
 pub struct FivePointCalibrator {
     pub active: bool,
     pub menu_mode: bool,
+    pub awaiting_confirm: bool,
     pub step_idx: usize,
-    intro_until: f64,
     step_start_t: f64,
     capture_beeped: bool,
     buf_x: Vec<f32>,
@@ -445,7 +445,6 @@ pub enum CalibStepOutcome {
 }
 
 impl FivePointCalibrator {
-    const MENU_INTRO_SEC: f64 = 2.6;
     const SETTLE_SEC: f64 = 1.35;
     const CAPTURE_SEC: f64 = 0.70;
 
@@ -453,8 +452,8 @@ impl FivePointCalibrator {
         Self {
             active: false,
             menu_mode: false,
+            awaiting_confirm: false,
             step_idx: 0,
-            intro_until: 0.0,
             step_start_t: 0.0,
             capture_beeped: false,
             buf_x: Vec::with_capacity(128),
@@ -471,48 +470,49 @@ impl FivePointCalibrator {
         }
     }
 
-    pub fn start(&mut self, now: f64, menu_mode: bool) -> String {
+    pub fn start(&mut self, now: f64, menu_mode: bool, require_confirm: bool) -> String {
         self.active = true;
         self.menu_mode = menu_mode;
+        self.awaiting_confirm = menu_mode && require_confirm;
         self.step_idx = 0;
-        self.intro_until = if menu_mode {
-            now + Self::MENU_INTRO_SEC
-        } else {
-            now
-        };
-        self.step_start_t = self.intro_until;
+        self.step_start_t = now;
         self.capture_beeped = false;
         self.buf_x.clear();
         self.buf_y.clear();
         self.results = [(0.0, 0.0); 5];
         let first = self.active_points()[0].1;
-        if menu_mode {
-            format!("[MENU CALIB] 菜单校准将跟随 DCS 原生 '+'（保持坐姿，自然看即可）-> {first}")
+        if self.awaiting_confirm {
+            "[MENU CALIB] 首次菜单校准说明已弹出，请按 [空格/回车/校准键] 或在桌面弹窗确认开始".to_string()
+        } else if menu_mode {
+            format!("[MENU CALIB 1/5] 请盯住 DCS 菜单黄色 '+' -> {first}")
         } else {
             format!("[CALIB 1/5] 请盯住 1.5m VR 黄色 '+' 靶环 -> {first}")
         }
     }
 
-    pub fn is_in_menu_intro(&self, now: f64) -> bool {
-        self.active && self.menu_mode && now < self.intro_until
-    }
-
-    pub fn intro_progress(&self, now: f64) -> f32 {
-        if !self.is_in_menu_intro(now) {
-            return 1.0;
-        }
-        let remain = (self.intro_until - now).clamp(0.0, Self::MENU_INTRO_SEC);
-        (1.0 - remain / Self::MENU_INTRO_SEC) as f32
+    pub fn confirm_menu_start(&mut self, now: f64) -> String {
+        self.awaiting_confirm = false;
+        self.step_idx = 0;
+        self.step_start_t = now;
+        self.capture_beeped = false;
+        self.buf_x.clear();
+        self.buf_y.clear();
+        let first = self.active_points()[0].1;
+        format!("[MENU CALIB 1/5] 已确认，请盯住 DCS 菜单黄色 '+' -> {first}")
     }
 
     pub fn cancel(&mut self) {
         self.active = false;
+        self.awaiting_confirm = false;
     }
 
     pub fn current_label(&self) -> String {
         let pts = self.active_points();
         if !self.active || self.step_idx >= pts.len() {
             return String::new();
+        }
+        if self.awaiting_confirm {
+            return "菜单校准 · 等待确认开始".to_string();
         }
         format!(
             "{} {}/5 · 盯住 {}",
@@ -556,7 +556,7 @@ impl FivePointCalibrator {
     ) -> CalibStepOutcome {
         let pts = *self.active_points();
         let (_, _, u, v) = pts[self.step_idx];
-        if self.menu_mode && now < self.intro_until {
+        if self.awaiting_confirm {
             return CalibStepOutcome::Running {
                 u: 0.50,
                 v: 0.50,

@@ -126,6 +126,7 @@ pub struct AppConfig {
     pub menu_scale_right: f32,
     pub menu_scale_up: f32,
     pub menu_scale_down: f32,
+    pub menu_calib_notice_acknowledged: bool,
 }
 
 impl Default for AppConfig {
@@ -190,6 +191,7 @@ impl Default for AppConfig {
             menu_scale_right: 0.62,
             menu_scale_up: 0.82,
             menu_scale_down: 0.82,
+            menu_calib_notice_acknowledged: false,
         }
     }
 }

@@ -7,9 +7,9 @@ use crate::input_bind::{
 use crate::menu_plane::MenuPlaneTracker;
 use crate::vr_overlay::{ToastTone, VrOverlayWriter, calib_point_to_view_pos};
 use crate::win32::{
-    HotkeyEvent, HotkeyTracker, beep_async, get_cursor_pos, get_dcs_foreground_rect,
-    get_primary_monitor_rect, is_dcs_hook_installed, is_mouse_button_held,
-    is_vr_recenter_key_down, move_cursor,
+    HotkeyEvent, HotkeyTracker, ModalKeyAction, ModalKeyTracker, beep_async, get_cursor_pos,
+    get_dcs_foreground_rect, get_primary_monitor_rect, is_dcs_hook_installed,
+    is_mouse_button_held, is_vr_recenter_key_down, move_cursor,
 };
 use std::collections::VecDeque;
 use std::net::UdpSocket;
@@ -45,6 +45,7 @@ pub struct TelemetrySnapshot {
     pub loaded_aircraft: Vec<String>,
     pub hook_installed: bool,
     pub calibrating: bool,
+    pub calib_awaiting_confirm: bool,
     pub calib_label: String,
     pub recording_slot: Option<RecordSlot>,
     pub recording_hint: String,
@@ -73,6 +74,7 @@ impl Default for TelemetrySnapshot {
             loaded_aircraft: Vec::new(),
             hook_installed: false,
             calibrating: false,
+            calib_awaiting_confirm: false,
             calib_label: String::new(),
             recording_slot: None,
             recording_hint: String::new(),
@@ -86,6 +88,7 @@ impl Default for TelemetrySnapshot {
 pub enum EngineCommand {
     TogglePause,
     StartCalibrate,
+    ConfirmCalibrate,
     CancelCalibrate,
     QuickRecenter,
     ResetCalibration,
@@ -303,6 +306,7 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
     let mut stabilizer = GazeStabilizer::new();
     let mut calibrator = FivePointCalibrator::new();
     let mut hotkeys = HotkeyTracker::default();
+    let mut modal_keys = ModalKeyTracker::default();
     let mut dinput = DirectInputManager::new();
     let mut binding_ctrl = BindingController::default();
     let mut overlay = VrOverlayWriter::new();
@@ -353,6 +357,7 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
     let mut last_target_label;
     let mut last_target_size;
     let mut last_snap = SnapResult::default();
+    let mut last_final_uv = (0.5f32, 0.5f32);
 
     loop {
         let now_s = start_instant.elapsed().as_secs_f64();
@@ -382,12 +387,27 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
                         let start_in_menu = cfg.menu_plane_enabled
                             && snapper.is_menu_active(hook_installed_cached)
                             && !desktop_test;
+                        let need_confirm = start_in_menu && !cfg.menu_calib_notice_acknowledged;
                         if start_in_menu {
                             menu_plane.reset_heading();
                         }
-                        let msg = calibrator.start(now_s, start_in_menu);
+                        if need_confirm {
+                            modal_keys.arm();
+                        }
+                        let msg = calibrator.start(now_s, start_in_menu, need_confirm);
                         beep_async(660, 100, cfg.audio_feedback);
                         push_log(&mut logs, msg);
+                    }
+                    EngineCommand::ConfirmCalibrate => {
+                        if calibrator.active && calibrator.awaiting_confirm {
+                            cfg.menu_calib_notice_acknowledged = true;
+                            let _ = cfg.save(&cfg_path);
+                            g.config = cfg.clone();
+                            menu_plane.reset_heading();
+                            let msg = calibrator.confirm_menu_start(now_s);
+                            beep_async(1040, 90, cfg.audio_feedback);
+                            push_log(&mut logs, msg);
+                        }
                     }
                     EngineCommand::CancelCalibrate => {
                         calibrator.cancel();
@@ -436,6 +456,8 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
                         let _ = cfg.save(&cfg_path);
                         g.config = cfg.clone();
                         stabilizer.reset(0.5, 0.5);
+                        last_final_uv = (0.5, 0.5);
+                        last_snap = SnapResult::default();
                         push_log(&mut logs, "座舱与菜单校准参数已恢复默认值");
                     }
                     EngineCommand::SetDesktopTest(v) => {
@@ -626,7 +648,15 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
                 );
             }
             if let Some(triggered_label) = triggers.calibrate {
-                if calibrator.active {
+                if calibrator.active && calibrator.awaiting_confirm {
+                    cfg.menu_calib_notice_acknowledged = true;
+                    let _ = cfg.save(&cfg_path);
+                    shared.lock().unwrap().config = cfg.clone();
+                    menu_plane.reset_heading();
+                    let msg = calibrator.confirm_menu_start(now_s);
+                    beep_async(1040, 90, cfg.audio_feedback);
+                    push_log(&mut logs, format!("[快捷键 {triggered_label}] {msg}"));
+                } else if calibrator.active {
                     calibrator.cancel();
                     beep_async(380, 120, cfg.audio_feedback);
                     overlay.show_toast("CALIB CANCELLED", ToastTone::Warning, 1400);
@@ -636,12 +666,39 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
                     let start_in_menu = cfg.menu_plane_enabled
                         && snapper.is_menu_active(hook_installed_cached)
                         && !desktop_test;
+                    let need_confirm = start_in_menu && !cfg.menu_calib_notice_acknowledged;
                     if start_in_menu {
                         menu_plane.reset_heading();
                     }
-                    let msg = calibrator.start(now_s, start_in_menu);
+                    if need_confirm {
+                        modal_keys.arm();
+                    }
+                    let msg = calibrator.start(now_s, start_in_menu, need_confirm);
                     beep_async(660, 100, cfg.audio_feedback);
                     push_log(&mut logs, format!("[快捷键 {triggered_label}] {msg}"));
+                }
+            }
+        }
+
+        // Poll Space / Enter / Backspace / Esc while Menu Calibration confirmation modal is open
+        if calibrator.active && calibrator.awaiting_confirm && !binding_ctrl.is_recording() {
+            if let Some(act) = modal_keys.poll() {
+                match act {
+                    ModalKeyAction::Confirm => {
+                        cfg.menu_calib_notice_acknowledged = true;
+                        let _ = cfg.save(&cfg_path);
+                        shared.lock().unwrap().config = cfg.clone();
+                        menu_plane.reset_heading();
+                        let msg = calibrator.confirm_menu_start(now_s);
+                        beep_async(1040, 90, cfg.audio_feedback);
+                        push_log(&mut logs, msg);
+                    }
+                    ModalKeyAction::Cancel => {
+                        calibrator.cancel();
+                        beep_async(380, 120, cfg.audio_feedback);
+                        overlay.show_toast("CALIB CANCELLED", ToastTone::Warning, 1400);
+                        push_log(&mut logs, "已取消菜单五点校准");
+                    }
                 }
             }
         }
@@ -815,6 +872,8 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
                     let _ = cfg.save(&cfg_path);
                     shared.lock().unwrap().config = cfg.clone();
                     stabilizer.reset(0.5, 0.5);
+                    last_final_uv = (0.5, 0.5);
+                    last_snap = SnapResult::default();
                     beep_async(1320, 110, cfg.audio_feedback);
                     overlay.show_toast(
                         if recenter_in_menu { "MENU RECENTERED" } else { "CENTER ZEROED" },
@@ -859,6 +918,8 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
         if in_menu_mode != prev_menu_active {
             prev_menu_active = in_menu_mode;
             stabilizer.reset(0.5, 0.5);
+            last_final_uv = (0.5, 0.5);
+            last_snap = SnapResult::default();
             if in_menu_mode {
                 menu_plane.reset_heading();
             }
@@ -869,148 +930,159 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
             last_pitch_deg = sample.pitch_deg;
 
             if calibrator.active {
-                let use_vr_target =
-                    !calibrator.menu_mode && cfg.vr_overlay_enabled && cfg.vr_overlay_calib_target;
-                if use_vr_target || target_rect.is_some() {
-                    last_status = "CALIB".to_string();
-                    let calib_outcome = if calibrator.menu_mode {
-                        if let Some(hq) = sample.head_quat {
-                            let gx = (sample.raw_x - cfg.zero_x) * sample.half_tan_x;
-                            let gy = -(sample.raw_y - cfg.zero_y) * sample.half_tan_y;
-                            if let Some(mp) = menu_plane.project(gx, gy, hq, sample.head_pos, &cfg) {
-                                calibrator.update_xy(
-                                    now_s,
-                                    mp.menu_tx,
-                                    mp.menu_ty,
-                                    sample.blink_max,
-                                    &cfg,
-                                )
+                if calibrator.awaiting_confirm {
+                    last_status = "CALIB_WAIT".to_string();
+                    overlay.update_menu_calibration_confirm_modal(cfg.vr_overlay_enabled);
+                } else {
+                    let use_vr_target = !calibrator.menu_mode
+                        && cfg.vr_overlay_enabled
+                        && cfg.vr_overlay_calib_target;
+                    if use_vr_target || target_rect.is_some() {
+                        last_status = "CALIB".to_string();
+                        let calib_outcome = if calibrator.menu_mode {
+                            if let Some(hq) = sample.head_quat {
+                                let gx = (sample.raw_x - cfg.zero_x) * sample.half_tan_x;
+                                let gy = -(sample.raw_y - cfg.zero_y) * sample.half_tan_y;
+                                if let Some(mp) =
+                                    menu_plane.project(gx, gy, hq, sample.head_pos, &cfg)
+                                {
+                                    calibrator.update_xy(
+                                        now_s,
+                                        mp.menu_tx,
+                                        mp.menu_ty,
+                                        sample.blink_max,
+                                        &cfg,
+                                    )
+                                } else {
+                                    calibrator.update_xy(now_s, 0.0, 0.0, 1.0, &cfg)
+                                }
                             } else {
-                                calibrator.update_xy(now_s, 0.0, 0.0, 1.0, &cfg)
+                                calibrator.update(now_s, &sample, &cfg)
                             }
                         } else {
                             calibrator.update(now_s, &sample, &cfg)
-                        }
-                    } else {
-                        calibrator.update(now_s, &sample, &cfg)
-                    };
+                        };
 
-                    match calib_outcome {
-                        CalibStepOutcome::Running {
-                            u,
-                            v,
-                            keepalive_px,
-                            beep_hz,
-                            prompt,
-                        } => {
-                            if let Some((f, d)) = beep_hz {
-                                beep_async(f, d, cfg.audio_feedback);
-                            }
-                            if let Some(p) = prompt {
-                                push_log(&mut logs, p);
-                            }
-                            if use_vr_target {
-                                let (capturing, progress) = calibrator.phase_progress(now_s);
-                                let pos = calib_point_to_view_pos(
-                                    u,
-                                    v,
-                                    sample.half_tan_x,
-                                    sample.half_tan_y,
-                                );
-                                overlay.update_calibration_target(
-                                    true,
-                                    calibrator.step_idx,
-                                    calibrator.current_tag(),
-                                    capturing,
-                                    progress,
-                                    pos,
-                                );
-                            } else if let Some(rect) = &target_rect {
-                                if calibrator.menu_mode && cfg.vr_overlay_enabled {
-                                    let in_intro = calibrator.is_in_menu_intro(now_s);
-                                    let (capturing, progress) = if in_intro {
-                                        (false, calibrator.intro_progress(now_s))
-                                    } else {
-                                        calibrator.phase_progress(now_s)
-                                    };
-                                    overlay.update_menu_calibration_banner(
+                        match calib_outcome {
+                            CalibStepOutcome::Running {
+                                u,
+                                v,
+                                keepalive_px,
+                                beep_hz,
+                                prompt,
+                            } => {
+                                if let Some((f, d)) = beep_hz {
+                                    beep_async(f, d, cfg.audio_feedback);
+                                }
+                                if let Some(p) = prompt {
+                                    push_log(&mut logs, p);
+                                }
+                                if use_vr_target {
+                                    let (capturing, progress) = calibrator.phase_progress(now_s);
+                                    let pos = calib_point_to_view_pos(
+                                        u,
+                                        v,
+                                        sample.half_tan_x,
+                                        sample.half_tan_y,
+                                    );
+                                    overlay.update_calibration_target(
                                         true,
-                                        in_intro,
                                         calibrator.step_idx,
                                         calibrator.current_tag(),
                                         capturing,
                                         progress,
+                                        pos,
                                     );
+                                } else if let Some(rect) = &target_rect {
+                                    if calibrator.menu_mode && cfg.vr_overlay_enabled {
+                                        let (capturing, progress) = calibrator.phase_progress(now_s);
+                                        overlay.update_menu_calibration_banner(
+                                            true,
+                                            calibrator.step_idx,
+                                            calibrator.current_tag(),
+                                            capturing,
+                                            progress,
+                                        );
+                                    }
+                                    let px = rect.left
+                                        + (u * (rect.width - 1) as f32).round() as i32
+                                        + keepalive_px;
+                                    let py =
+                                        rect.top + (v * (rect.height - 1) as f32).round() as i32;
+                                    move_cursor(px, py, &cfg.injection_mode);
+                                    last_injected_px = Some((px, py));
                                 }
-                                let px = rect.left + (u * (rect.width - 1) as f32).round() as i32 + keepalive_px;
-                                let py = rect.top + (v * (rect.height - 1) as f32).round() as i32;
-                                move_cursor(px, py, &cfg.injection_mode);
-                                last_injected_px = Some((px, py));
                             }
-                        }
-                        CalibStepOutcome::Completed(solved) => {
-                            if calibrator.menu_mode {
-                                cfg.menu_zero_x = solved.zero_x;
-                                cfg.menu_zero_y = solved.zero_y;
-                                cfg.menu_scale_left = solved.scale_left;
-                                cfg.menu_scale_right = solved.scale_right;
-                                cfg.menu_scale_up = solved.scale_up;
-                                cfg.menu_scale_down = solved.scale_down;
-                            } else {
-                                cfg.zero_x = solved.zero_x;
-                                cfg.zero_y = solved.zero_y;
-                                cfg.scale_left = solved.scale_left;
-                                cfg.scale_right = solved.scale_right;
-                                cfg.scale_up = solved.scale_up;
-                                cfg.scale_down = solved.scale_down;
-                                cfg.invert_x = solved.invert_x;
-                                cfg.invert_y = solved.invert_y;
-                            }
-                            let _ = cfg.save(&cfg_path);
-                            shared.lock().unwrap().config = cfg.clone();
-                            stabilizer.reset(0.5, 0.5);
-                            beep_async(1480, 140, cfg.audio_feedback);
-                            overlay.show_toast(
-                                if calibrator.menu_mode { "MENU CALIB SAVED" } else { "CALIB SAVED" },
-                                ToastTone::Success,
-                                1800,
-                            );
-                            overlay.tick_idle(cfg.vr_overlay_enabled);
-                            push_log(
-                                &mut logs,
+                            CalibStepOutcome::Completed(solved) => {
                                 if calibrator.menu_mode {
-                                    format!(
-                                        "菜单五点校准完成！zero=({:+.4},{:+.4}) L={:.2} R={:.2} U={:.2} D={:.2}",
-                                        cfg.menu_zero_x,
-                                        cfg.menu_zero_y,
-                                        cfg.menu_scale_left,
-                                        cfg.menu_scale_right,
-                                        cfg.menu_scale_up,
-                                        cfg.menu_scale_down
-                                    )
+                                    cfg.menu_zero_x = solved.zero_x;
+                                    cfg.menu_zero_y = solved.zero_y;
+                                    cfg.menu_scale_left = solved.scale_left;
+                                    cfg.menu_scale_right = solved.scale_right;
+                                    cfg.menu_scale_up = solved.scale_up;
+                                    cfg.menu_scale_down = solved.scale_down;
                                 } else {
-                                    format!(
-                                        "座舱五点校准完成！zero=({:+.4},{:+.4}) L={:.2} R={:.2} U={:.2} D={:.2}",
-                                        cfg.zero_x,
-                                        cfg.zero_y,
-                                        cfg.scale_left,
-                                        cfg.scale_right,
-                                        cfg.scale_up,
-                                        cfg.scale_down
-                                    )
-                                },
-                            );
+                                    cfg.zero_x = solved.zero_x;
+                                    cfg.zero_y = solved.zero_y;
+                                    cfg.scale_left = solved.scale_left;
+                                    cfg.scale_right = solved.scale_right;
+                                    cfg.scale_up = solved.scale_up;
+                                    cfg.scale_down = solved.scale_down;
+                                    cfg.invert_x = solved.invert_x;
+                                    cfg.invert_y = solved.invert_y;
+                                }
+                                let _ = cfg.save(&cfg_path);
+                                shared.lock().unwrap().config = cfg.clone();
+                                stabilizer.reset(0.5, 0.5);
+                                last_final_uv = (0.5, 0.5);
+                                last_snap = SnapResult::default();
+                                beep_async(1480, 140, cfg.audio_feedback);
+                                overlay.show_toast(
+                                    if calibrator.menu_mode {
+                                        "MENU CALIB SAVED"
+                                    } else {
+                                        "CALIB SAVED"
+                                    },
+                                    ToastTone::Success,
+                                    1800,
+                                );
+                                overlay.tick_idle(cfg.vr_overlay_enabled);
+                                push_log(
+                                    &mut logs,
+                                    if calibrator.menu_mode {
+                                        format!(
+                                            "菜单五点校准完成！zero=({:+.4},{:+.4}) L={:.2} R={:.2} U={:.2} D={:.2}",
+                                            cfg.menu_zero_x,
+                                            cfg.menu_zero_y,
+                                            cfg.menu_scale_left,
+                                            cfg.menu_scale_right,
+                                            cfg.menu_scale_up,
+                                            cfg.menu_scale_down
+                                        )
+                                    } else {
+                                        format!(
+                                            "座舱五点校准完成！zero=({:+.4},{:+.4}) L={:.2} R={:.2} U={:.2} D={:.2}",
+                                            cfg.zero_x,
+                                            cfg.zero_y,
+                                            cfg.scale_left,
+                                            cfg.scale_right,
+                                            cfg.scale_up,
+                                            cfg.scale_down
+                                        )
+                                    },
+                                );
+                            }
+                            CalibStepOutcome::Failed(err) => {
+                                beep_async(320, 220, cfg.audio_feedback);
+                                overlay.show_toast("CALIB FAILED", ToastTone::Warning, 1800);
+                                overlay.tick_idle(cfg.vr_overlay_enabled);
+                                push_log(&mut logs, format!("五点校准失败: {err}"));
+                            }
                         }
-                        CalibStepOutcome::Failed(err) => {
-                            beep_async(320, 220, cfg.audio_feedback);
-                            overlay.show_toast("CALIB FAILED", ToastTone::Warning, 1800);
-                            overlay.tick_idle(cfg.vr_overlay_enabled);
-                            push_log(&mut logs, format!("五点校准失败: {err}"));
-                        }
+                    } else {
+                        last_status = "CALIB_WAIT".to_string();
+                        overlay.tick_idle(cfg.vr_overlay_enabled);
                     }
-                } else {
-                    last_status = "CALIB_WAIT".to_string();
-                    overlay.tick_idle(cfg.vr_overlay_enabled);
                 }
             } else {
                 overlay.tick_idle(cfg.vr_overlay_enabled);
@@ -1045,39 +1117,42 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
                 };
 
                 // Stage 4: 3D Cockpit Switch Snapping (only in cockpit mode)
-                let snap = if !menu_3d_used && !stab.blink_frozen && !stab.button_frozen {
-                    snapper.evaluate(
+                // Preserve post-snap UV & snap state during mouse-button freeze (and
+                // blinks while snapped) so holding LMB/RMB never drops back to the
+                // pre-snap gaze coordinate.
+                let snap = if menu_3d_used {
+                    SnapResult {
+                        state: "MENU_3D".to_string(),
+                        ..Default::default()
+                    }
+                } else if stab.button_frozen {
+                    stab.u = last_final_uv.0;
+                    stab.v = last_final_uv.1;
+                    last_snap.clone()
+                } else if stab.blink_frozen {
+                    if last_snap.snapped {
+                        stab.u = last_final_uv.0;
+                        stab.v = last_final_uv.1;
+                    }
+                    last_snap.clone()
+                } else {
+                    let evaluated = snapper.evaluate(
                         gaze_tx,
                         gaze_ty,
                         cfg.cockpit_snap_enabled,
                         cfg.cockpit_snap_enter_deg,
                         cfg.cockpit_snap_exit_deg,
-                    )
-                } else {
-                    SnapResult {
-                        aircraft: if menu_3d_used {
-                            String::new()
-                        } else {
-                            last_snap.aircraft.clone()
-                        },
-                        state: if menu_3d_used {
-                            "MENU_3D".to_string()
-                        } else {
-                            last_snap.state.clone()
-                        },
-                        candidates: if menu_3d_used { 0 } else { last_snap.candidates },
-                        paired: if menu_3d_used { false } else { last_snap.paired },
-                        ..Default::default()
+                    );
+                    if evaluated.snapped {
+                        let snap_raw_x = (evaluated.snap_tx / sample.half_tan_x) + cfg.zero_x;
+                        let snap_raw_y = (-evaluated.snap_ty / sample.half_tan_y) + cfg.zero_y;
+                        let (su, sv) = GazeStabilizer::map_raw_to_uv(&cfg, snap_raw_x, snap_raw_y);
+                        stab.u = su;
+                        stab.v = sv;
                     }
+                    evaluated
                 };
-
-                if snap.snapped {
-                    let snap_raw_x = (snap.snap_tx / sample.half_tan_x) + cfg.zero_x;
-                    let snap_raw_y = (-snap.snap_ty / sample.half_tan_y) + cfg.zero_y;
-                    let (su, sv) = GazeStabilizer::map_raw_to_uv(&cfg, snap_raw_x, snap_raw_y);
-                    stab.u = su;
-                    stab.v = sv;
-                }
+                last_final_uv = (stab.u, stab.v);
                 last_snap = snap;
 
                 // Smart physical mouse coexistence
@@ -1128,8 +1203,6 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
                 } else if mouse_owned {
                     last_status = "MOUSE_OWN".to_string();
                 } else if let Some(rect) = &target_rect {
-                    let px = rect.left + (stab.u * (rect.width - 1) as f32).round() as i32;
-                    let py = rect.top + (stab.v * (rect.height - 1) as f32).round() as i32;
                     last_status = if stab.button_frozen {
                         "BTN_HOLD"
                     } else if stab.blink_frozen {
@@ -1144,13 +1217,26 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
                         "RUN"
                     }
                     .to_string();
-                    move_cursor(px, py, &cfg.injection_mode);
-                    last_injected_px = Some((px, py));
+                    if !stab.button_frozen {
+                        let px = rect.left + (stab.u * (rect.width - 1) as f32).round() as i32;
+                        let py = rect.top + (stab.v * (rect.height - 1) as f32).round() as i32;
+                        move_cursor(px, py, &cfg.injection_mode);
+                        last_injected_px = Some((px, py));
+                    }
                 }
             }
         } else {
-            last_status = if paused { "PAUSED" } else { "WAIT_XR" }.to_string();
-            if !calibrator.active {
+            last_status = if paused {
+                "PAUSED"
+            } else if calibrator.active && calibrator.awaiting_confirm {
+                "CALIB_WAIT"
+            } else {
+                "WAIT_XR"
+            }
+            .to_string();
+            if calibrator.active && calibrator.awaiting_confirm {
+                overlay.update_menu_calibration_confirm_modal(cfg.vr_overlay_enabled);
+            } else if !calibrator.active {
                 overlay.tick_idle(cfg.vr_overlay_enabled);
             }
         }
@@ -1180,6 +1266,7 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
             s.snap_candidates = last_snap.candidates;
             s.snap_paired = last_snap.paired;
             s.calibrating = calibrator.active;
+            s.calib_awaiting_confirm = calibrator.active && calibrator.awaiting_confirm;
             s.calib_label = calibrator.current_label();
             s.recording_slot = binding_ctrl.recording_slot();
             s.recording_hint = recording_hint.clone();
