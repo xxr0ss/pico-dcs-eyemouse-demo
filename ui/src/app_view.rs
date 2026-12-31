@@ -80,7 +80,7 @@ impl PicoDcsGazeApp {
             "MENU_3D" => (rgb(0x0c4a6e), rgb(0x38bdf8), "菜单 3D 平面"),
             "LOCKED" => (rgb(0x1e3a8a), rgb(0x60a5fa), "凝视锁定"),
             "RUN" => (rgb(0x065f46), rgb(0x6ee7b7), "运行中"),
-            "CALIB" | "CALIB_WAIT" => (rgb(0x4c1d95), rgb(0xc4b5fd), "五点校准中"),
+            "CALIB" | "CALIB_WAIT" => (rgb(0x4c1d95), rgb(0xc4b5fd), "校准中"),
             "MOUSE_OWN" => (rgb(0x78350f), rgb(0xfcd34d), "物理鼠标接管"),
             "BLINK" => (rgb(0x312e81), rgb(0xa5b4fc), "眨眼冻结"),
             "BTN_HOLD" => (rgb(0x7c2d12), rgb(0xfdba74), "按键冻结"),
@@ -223,7 +223,7 @@ impl PicoDcsGazeApp {
                         Button::new("btn-calib-start")
                             .primary()
                             .xsmall()
-                            .label("5 点校准")
+                            .label("开始校准")
                             .on_click(cx.listener(|view, _, _, _| {
                                 view.send_cmd(EngineCommand::StartCalibrate);
                             }))
@@ -521,7 +521,7 @@ impl PicoDcsGazeApp {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("5 点自动校准"),
+                            .child("自动校准"),
                     )
                     .child(self.render_binding_row(
                         "bind-calib-key",
@@ -577,7 +577,7 @@ impl PicoDcsGazeApp {
                             .min_w_0()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("端到端五点直校（零手调 Offset / Scale）"),
+                            .child("端到端自动校准（零手调 Offset / Scale）"),
                     )
                     .child(
                         div().flex_shrink_0().child(
@@ -602,7 +602,7 @@ impl PicoDcsGazeApp {
                             .min_w_0()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("座舱校准：头显内自绘 1.5 m 固定景深黄色 '+' 靶环（消除座舱与天空景深跳变）。"),
+                            .child("座舱校准：头显内 7 点六边形柔光轨道引导（居中提示自动淡出、圆点收缩采集）。"),
                     )
                     .child(
                         div()
@@ -610,7 +610,7 @@ impl PicoDcsGazeApp {
                             .min_w_0()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("菜单校准：跟随 DCS 菜单自带黄色 '+'（丈量 3D 大屏尺寸，转头时光标留原位属正常）。"),
+                            .child("菜单校准：跟随 DCS 菜单自带白色圆点（丈量 3D 大屏尺寸，转头时光标留原位属正常）。"),
                     ),
             )
             .child(
@@ -1063,7 +1063,7 @@ impl PicoDcsGazeApp {
                             .child(self.toggle_row(
                                 "sw-vr-calib",
                                 "固定景深 VR 校准靶点 (1.5 m)",
-                                "校准时自绘固定景深黄色 '+' 靶环，避免游戏光标忽远忽近",
+                                "座舱校准时自绘 1.5 m 固定景深 7 点六边形轨道圆点，避免游戏光标忽远忽近",
                                 vr_calib_target_on,
                                 cx.listener(|view, checked, _, _| {
                                     let on = *checked;
@@ -1397,7 +1397,7 @@ impl PicoDcsGazeApp {
                             .gap_1p5()
                             .text_xs()
                             .text_color(cx.theme().foreground)
-                            .child("• 菜单校准会直接移动游戏里的黄色 '+' 光标。")
+                            .child("• 菜单校准会直接移动游戏里的白色圆点光标。")
                             .child("• 转头时光标留在原位是正常的，自然盯着看就行。")
                             .child("• 坐姿保持稳定，确认后依次看 5 个点即可完成。")
                             .child(

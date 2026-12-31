@@ -1,12 +1,13 @@
 //! Shared-memory VR Quad Overlay renderer for `XR_APILAYER_PICO_dcs_gaze`.
 //!
 //! Draws:
-//!   1. Fixed-depth (1.50 m) 5-point calibration target (DCS yellow '+' + cyan reticle ring
-//!      + clockwise radial capture progress arc + step readout), completely eliminating
-//!      cockpit/sky depth jumping and eye-vergence parallax during calibration.
+//!   1. Fixed-depth (1.50 m) 7-point hexagonal orbital calibration target (tactical emerald
+//!      arc trails + shrinking fixation orb + centered fade-out instruction), completely
+//!      eliminating cockpit/sky depth jumping and eye-vergence parallax during calibration.
 //!   2. Lightweight VR HUD status toasts (GAZE ACTIVE / PAUSED / RECENTERED / 3D SNAP).
 
-use std::f32::consts::{PI, TAU};
+use crate::gaze_filter::{HEX_CALIB_DEPTH_M, HEX_QUAD_SIZE_M, OrbitalVisualPhase};
+use std::f32::consts::PI;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use std::time::{Duration, Instant};
@@ -32,6 +33,7 @@ pub const CALIB_FIXED_DEPTH_M: f32 = 1.50;
 
 /// Nominal isotropic DCS VR cursor tangent scale (empirically matched to DCS projection:
 /// scale_x ~= 0.488, scale_y ~= 0.488 * (half_tan_y / half_tan_x)).
+#[cfg(test)]
 pub const DCS_NOMINAL_SCALE_X: f32 = 0.488;
 
 #[repr(C)]
@@ -71,6 +73,7 @@ struct ActiveToast {
 
 /// Computes the exact fixed-depth `VIEW`-space position `(x, y, -1.50)` for a calibration
 /// point `(u, v)` given the headset's current per-frame `half_tan_x` / `half_tan_y`.
+#[cfg(test)]
 pub fn calib_point_to_view_pos(u: f32, v: f32, half_tan_x: f32, half_tan_y: f32) -> (f32, f32, f32) {
     let htx = half_tan_x.max(0.2);
     let hty = half_tan_y.max(0.2);
@@ -94,9 +97,9 @@ pub struct VrOverlayWriter {
     seq: u32,
     pixels: Vec<u8>,
     toast: Option<ActiveToast>,
+    calib_complete_started: Option<Instant>,
     showing_calib: bool,
     showing_confirm_modal: bool,
-    last_menu_step: Option<usize>,
     last_calib_draw: Instant,
     last_heartbeat: Instant,
 }
@@ -135,9 +138,9 @@ impl VrOverlayWriter {
             seq: 0,
             pixels: vec![0u8; OVERLAY_PIX_BYTES],
             toast: None,
+            calib_complete_started: None,
             showing_calib: false,
             showing_confirm_modal: false,
-            last_menu_step: None,
             last_calib_draw: Instant::now() - Duration::from_secs(1),
             last_heartbeat: Instant::now() - Duration::from_secs(1),
         };
@@ -169,12 +172,20 @@ impl VrOverlayWriter {
     }
 
     pub fn show_toast(&mut self, text: impl Into<String>, tone: ToastTone, duration_ms: u64) {
+        self.calib_complete_started = None;
         self.toast = Some(ActiveToast {
             text: text.into(),
             tone,
             expires_at: Instant::now() + Duration::from_millis(duration_ms),
             drawn: false,
         });
+    }
+
+    /// Triggers the closing rainbow ring + centered "✓ 校准完成" animation.
+    pub fn start_calib_complete_anim(&mut self) {
+        self.toast = None;
+        self.calib_complete_started = Some(Instant::now());
+        self.last_calib_draw = Instant::now() - Duration::from_secs(1);
     }
 
     fn set_hidden(&mut self) {
@@ -241,45 +252,42 @@ impl VrOverlayWriter {
         self.last_heartbeat = Instant::now();
     }
 
-    /// Updates the fixed-depth 5-point calibration target (throttled to ~30 Hz).
-    pub fn update_calibration_target(
-        &mut self,
-        enabled: bool,
-        step_idx: usize,
-        tag: &str,
-        capturing: bool,
-        progress: f32,
-        pos: (f32, f32, f32),
-    ) {
+    /// Updates the PICO-inspired 7-point hexagonal orbital VR calibration (~60 Hz).
+    pub fn update_orbital_calibration(&mut self, enabled: bool, phase: OrbitalVisualPhase) {
         if !enabled {
-            if self.showing_calib {
+            if self.showing_calib || self.showing_confirm_modal {
                 self.showing_calib = false;
+                self.showing_confirm_modal = false;
                 self.set_hidden();
             }
             return;
         }
-        if self.showing_calib && self.last_calib_draw.elapsed() < Duration::from_millis(33) {
+        if self.showing_calib
+            && !self.showing_confirm_modal
+            && self.last_calib_draw.elapsed() < Duration::from_millis(16)
+        {
             self.touch_heartbeat();
             return;
         }
         self.showing_calib = true;
+        self.showing_confirm_modal = false;
+        self.calib_complete_started = None;
         self.last_calib_draw = Instant::now();
 
-        let dim = 384usize;
-        render_calib_target(&mut self.pixels, dim, step_idx, tag, capturing, progress);
-        self.publish_frame(dim, dim, pos, (0.25, 0.25));
+        render_orbital_calib_frame(&mut self.pixels, phase);
+        self.publish_frame(
+            OVERLAY_MAX_DIM,
+            OVERLAY_MAX_DIM,
+            (0.0, 0.0, -HEX_CALIB_DEPTH_M),
+            (HEX_QUAD_SIZE_M, HEX_QUAD_SIZE_M),
+        );
     }
 
     /// Shows a centered VR confirmation modal before Menu 5-point calibration starts,
     /// so the user can read the guidance and explicitly confirm before Point 1 begins.
     pub fn update_menu_calibration_confirm_modal(&mut self, enabled: bool) {
         if !enabled {
-            if self.showing_calib || self.showing_confirm_modal {
-                self.showing_calib = false;
-                self.showing_confirm_modal = false;
-                self.last_menu_step = None;
-                self.set_hidden();
-            }
+            self.hide_active_calibration();
             return;
         }
         if self.showing_confirm_modal {
@@ -288,67 +296,62 @@ impl VrOverlayWriter {
         }
         self.showing_calib = true;
         self.showing_confirm_modal = true;
-        self.last_menu_step = None;
 
         let (w, h) = (512usize, 320usize);
         render_menu_calib_confirm_modal(&mut self.pixels, w, h);
         self.publish_frame(w, h, (0.0, 0.0, -CALIB_FIXED_DEPTH_M), (0.60, 0.375));
     }
 
-    /// Updates the VR HUD banner during Menu 5-point calibration.
-    /// Automatically flips to the bottom during the UP point (step_idx == 3) so it
-    /// never obstructs DCS's native yellow '+' crosshair on any of the 5 points.
-    pub fn update_menu_calibration_banner(
-        &mut self,
-        enabled: bool,
-        step_idx: usize,
-        tag: &str,
-        capturing: bool,
-        progress: f32,
-    ) {
-        if !enabled {
-            if self.showing_calib || self.showing_confirm_modal {
-                self.showing_calib = false;
-                self.showing_confirm_modal = false;
-                self.last_menu_step = None;
-                self.set_hidden();
-            }
-            return;
+    /// Hides any active calibration overlay / modal so Menu calibration stays
+    /// completely distraction-free while the user follows DCS's native '+'.
+    pub fn hide_active_calibration(&mut self) {
+        if self.showing_calib || self.showing_confirm_modal {
+            self.showing_calib = false;
+            self.showing_confirm_modal = false;
+            self.set_hidden();
         }
-        let step_changed = self.last_menu_step != Some(step_idx) || self.showing_confirm_modal;
-        if !step_changed
-            && self.showing_calib
-            && self.last_calib_draw.elapsed() < Duration::from_millis(50)
-        {
-            self.touch_heartbeat();
-            return;
-        }
-        self.showing_calib = true;
-        self.showing_confirm_modal = false;
-        self.last_menu_step = Some(step_idx);
-        self.last_calib_draw = Instant::now();
-
-        let (w, h) = (512usize, 112usize);
-        render_menu_calib_banner(&mut self.pixels, w, h, step_idx, tag, capturing, progress);
-        let pos = menu_calib_banner_pos();
-        self.publish_frame(w, h, pos, (0.36, 0.080));
     }
 
-    /// Drives non-calibration VR HUD toasts and auto-hides when expired.
+    /// Drives non-calibration VR HUD toasts, closing calibration animation, and auto-hides.
     pub fn tick_idle(&mut self, enabled: bool) {
         if self.showing_calib || self.showing_confirm_modal {
             self.showing_calib = false;
             self.showing_confirm_modal = false;
-            self.last_menu_step = None;
-            if let Some(t) = &mut self.toast {
-                t.drawn = false;
-            } else {
-                self.set_hidden();
+            if self.calib_complete_started.is_none() {
+                if let Some(t) = &mut self.toast {
+                    t.drawn = false;
+                } else {
+                    self.set_hidden();
+                }
             }
         }
         if !enabled {
             self.toast = None;
+            self.calib_complete_started = None;
             self.set_hidden();
+            return;
+        }
+
+        if let Some(started) = self.calib_complete_started {
+            let elapsed = started.elapsed().as_secs_f32();
+            const TOTAL_COMPLETE_SEC: f32 = 1.85;
+            if elapsed >= TOTAL_COMPLETE_SEC {
+                self.calib_complete_started = None;
+                self.set_hidden();
+                return;
+            }
+            if self.last_calib_draw.elapsed() >= Duration::from_millis(16) {
+                self.last_calib_draw = Instant::now();
+                render_orbital_complete_frame(&mut self.pixels, elapsed);
+                self.publish_frame(
+                    OVERLAY_MAX_DIM,
+                    OVERLAY_MAX_DIM,
+                    (0.0, 0.0, -HEX_CALIB_DEPTH_M),
+                    (HEX_QUAD_SIZE_M, HEX_QUAD_SIZE_M),
+                );
+            } else {
+                self.touch_heartbeat();
+            }
             return;
         }
         let now = Instant::now();
@@ -439,101 +442,442 @@ fn sd_rounded_box(px: f32, py: f32, bx: f32, by: f32, r: f32) -> f32 {
     qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
 }
 
-pub fn render_calib_target(
+#[inline]
+fn ease_in_out_cubic(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    if x < 0.5 {
+        4.0 * x * x * x
+    } else {
+        1.0 - (-2.0 * x + 2.0).powi(3) * 0.5
+    }
+}
+
+#[inline]
+fn ease_out_cubic(t: f32) -> f32 {
+    let x = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - x * x * x
+}
+
+#[inline]
+fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax;
+    let pay = py - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let denom = (bax * bax + bay * bay).max(1e-6);
+    let h = ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0);
+    (pax - bax * h).hypot(pay - bay * h)
+}
+
+// Sleek minimalist tactical emerald palette (modern stealth avionics / optical green)
+const TAC_GREEN_DIM: (u8, u8, u8) = (16, 185, 129);    // #10b981 traversed trail
+const TAC_GREEN_MAIN: (u8, u8, u8) = (52, 211, 153);   // #34d399 orb & active arc
+const TAC_GREEN_BRIGHT: (u8, u8, u8) = (167, 243, 208); // #a7f3d0 luminous head / highlight
+const TAC_CENTER_ORB: (u8, u8, u8) = (110, 231, 183);  // #6ee7b7 center fixation orb
+
+const ORBIT_R_PX: f32 = 186.0;
+
+#[inline]
+fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+    let k = t.clamp(0.0, 1.0);
+    (
+        (a.0 as f32 + (b.0 as f32 - a.0 as f32) * k).round() as u8,
+        (a.1 as f32 + (b.1 as f32 - a.1 as f32) * k).round() as u8,
+        (a.2 as f32 + (b.2 as f32 - a.2 as f32) * k).round() as u8,
+    )
+}
+
+#[inline]
+fn hex_vertex_px(hex_idx: usize) -> (f32, f32) {
+    let cx = OVERLAY_MAX_DIM as f32 * 0.5;
+    let cy = OVERLAY_MAX_DIM as f32 * 0.5;
+    let ang = (hex_idx as f32) * (PI / 3.0);
+    (cx + ORBIT_R_PX * ang.sin(), cy - ORBIT_R_PX * ang.cos())
+}
+
+/// Draws the clockwise tactical-emerald orbital trail from 12 o'clock up to `sweep_deg`
+/// with mathematically smooth semicircular rounded caps at BOTH ends, while cleanly
+/// masking out any active fixation orb so zero trail pixels bleed through.
+fn draw_orbital_trail_masked(
     buf: &mut [u8],
-    dim: usize,
-    step_idx: usize,
-    tag: &str,
-    capturing: bool,
-    progress: f32,
+    sweep_deg: f32,
+    head_tail_deg: f32,
+    base_alpha: f32,
+    global_alpha: f32,
+    mask_orb: Option<(f32, f32, f32)>,
 ) {
-    clear_rows(buf, dim);
-    let cx = dim as f32 * 0.5;
-    let cy = dim as f32 * 0.5; // Exact geometric center of Quad -> zero vertical bias!
-    let prog = progress.clamp(0.0, 1.0);
+    if sweep_deg <= 0.1 || global_alpha <= 0.004 {
+        return;
+    }
+    let cx = OVERLAY_MAX_DIM as f32 * 0.5;
+    let cy = OVERLAY_MAX_DIM as f32 * 0.5;
+    let full_circle = sweep_deg >= 359.5;
+    let r_min_sq = (ORBIT_R_PX - 13.0).powi(2);
+    let r_max_sq = (ORBIT_R_PX + 13.0).powi(2);
+    let y0 = ((cy - ORBIT_R_PX - 14.0).max(0.0)) as usize;
+    let y1 = ((cy + ORBIT_R_PX + 14.0).min(OVERLAY_MAX_DIM as f32)) as usize;
+    let x0 = ((cx - ORBIT_R_PX - 14.0).max(0.0)) as usize;
+    let x1 = ((cx + ORBIT_R_PX + 14.0).min(OVERLAY_MAX_DIM as f32)) as usize;
 
-    for y in 0..dim {
-        for x in 0..dim {
-            let dx = x as f32 + 0.5 - cx;
-            let dy = y as f32 + 0.5 - cy;
-            let dist = dx.hypot(dy);
+    // Exact start (12 o'clock) and head endpoint coordinates for true semicircular round caps
+    let sx = cx;
+    let sy = cy - ORBIT_R_PX;
+    let e_rad = sweep_deg.to_radians();
+    let ex = cx + ORBIT_R_PX * e_rad.sin();
+    let ey = cy - ORBIT_R_PX * e_rad.cos();
 
-            // 1. Subtle dark translucent circular backdrop so yellow '+' pops over bright sky or HUD
-            let bg_a = (1.0 - smoothstep(104.0, 120.0, dist)) * 0.48;
-            if bg_a > 0.001 {
-                blend_px(buf, x, y, 10, 15, 24, bg_a);
+    for y in y0..y1 {
+        let fy = y as f32 + 0.5;
+        let dy = fy - cy;
+        let dy2 = dy * dy;
+        for x in x0..x1 {
+            let fx = x as f32 + 0.5;
+            let dx = fx - cx;
+            let r2 = dx * dx + dy2;
+            if r2 < r_min_sq || r2 > r_max_sq {
+                continue;
+            }
+            let mut orb_cut = 1.0f32;
+            if let Some((ox, oy, orad)) = mask_orb {
+                let d_orb = (fx - ox).hypot(fy - oy);
+                if d_orb <= orad - 1.5 {
+                    continue;
+                }
+                orb_cut = smoothstep(orad - 1.5, orad + 1.0, d_orb);
             }
 
-            // 2. Crisp outer cyan guide ring (radius 64px)
-            let ring_d = (dist - 64.0).abs();
-            let ring_a = (1.0 - smoothstep(1.6, 3.0, ring_d)) * if capturing { 0.95 } else { 0.72 };
-            if ring_a > 0.001 {
-                if capturing {
-                    blend_px(buf, x, y, 52, 211, 153, ring_a); // Emerald when locking
+            let mut ang = (dy.atan2(dx) + PI * 0.5).to_degrees();
+            if ang < 0.0 {
+                ang += 360.0;
+            }
+
+            let (rd, eff_ang) = if full_circle || ang <= sweep_deg {
+                ((r2.sqrt() - ORBIT_R_PX).abs(), ang)
+            } else {
+                let ds = (fx - sx).hypot(fy - sy);
+                let de = (fx - ex).hypot(fy - ey);
+                if ds < de {
+                    (ds, 0.0)
                 } else {
-                    blend_px(buf, x, y, 56, 189, 248, ring_a); // Sky cyan when settling
+                    (de, sweep_deg)
                 }
+            };
+            if rd > 11.5 {
+                continue;
             }
 
-            // 3. Clockwise radial capture progress arc (radius 82px, thickness 8px)
-            let track_d = (dist - 82.0).abs();
-            let track_a = (1.0 - smoothstep(3.0, 4.6, track_d)) * 0.28;
-            if track_a > 0.001 {
-                blend_px(buf, x, y, 148, 163, 184, track_a);
+            let dist_head = (sweep_deg - eff_ang).max(0.0);
+            let head_boost = if head_tail_deg > 1.0 {
+                1.0 - smoothstep(0.0, head_tail_deg, dist_head)
+            } else {
+                0.0
+            };
+            let col = lerp_rgb(TAC_GREEN_DIM, TAC_GREEN_BRIGHT, head_boost * 0.78);
+            let thick = 3.2 + 1.8 * head_boost;
+            let a_core = (1.0 - smoothstep(thick - 0.9, thick + 0.9, rd))
+                * (base_alpha + 0.62 * head_boost);
+            let a_glow =
+                (1.0 - smoothstep(thick, thick + 6.0, rd)) * (0.05 + 0.14 * head_boost);
+            let a = a_core.max(a_glow) * global_alpha * orb_cut;
+            if a > 0.004 {
+                blend_px(buf, x, y, col.0, col.1, col.2, a);
             }
-            if capturing && prog > 0.005 {
-                // Angle clockwise from 12 o'clock (-PI/2) in [0, TAU)
-                let mut ang = dy.atan2(dx) + PI * 0.5;
-                if ang < 0.0 {
-                    ang += TAU;
+        }
+    }
+}
+
+/// Draws a crisp opaque-feeling pastel fixation orb with a pure white core dot
+/// (plus a subtle dark outer contrast rim for bright sky readability).
+/// Any underlying trail pixels inside `outer_r` are already masked out so zero
+/// overlap seam ever shows through.
+fn draw_fixation_orb(
+    buf: &mut [u8],
+    ox: f32,
+    oy: f32,
+    outer_r: f32,
+    core_r: f32,
+    col: (u8, u8, u8),
+    alpha: f32,
+) {
+    if outer_r < 0.8 || alpha <= 0.004 {
+        return;
+    }
+    let pad = outer_r + 10.0;
+    let x0 = (ox - pad).max(0.0) as usize;
+    let x1 = (ox + pad + 1.0).min(OVERLAY_MAX_DIM as f32) as usize;
+    let y0 = (oy - pad).max(0.0) as usize;
+    let y1 = (oy + pad + 1.0).min(OVERLAY_MAX_DIM as f32) as usize;
+
+    for y in y0..y1 {
+        let dy = y as f32 + 0.5 - oy;
+        for x in x0..x1 {
+            let dx = x as f32 + 0.5 - ox;
+            let d = dx.hypot(dy);
+
+            // Subtle dark contrast rim outside orb so it stays clean on bright clouds
+            let dark_rim = (1.0 - smoothstep(outer_r, outer_r + 5.5, d)) * 0.30 * alpha;
+            if dark_rim > 0.004 && d >= outer_r - 1.0 {
+                blend_px(buf, x, y, 8, 12, 18, dark_rim);
+            }
+
+            // Soft outer colored glow
+            let glow = (1.0 - smoothstep(outer_r - 0.5, outer_r + 7.5, d)) * 0.28 * alpha;
+            if glow > 0.004 && d >= outer_r - 0.8 {
+                blend_px(buf, x, y, col.0, col.1, col.2, glow);
+            }
+
+            // Solid, clean, uniform pastel orb body (high opacity -> zero bleed-through!)
+            let disc = (1.0 - smoothstep(outer_r - 1.1, outer_r + 0.7, d)) * 0.94 * alpha;
+            if disc > 0.004 {
+                // Gently brighter toward center for tactile optical depth
+                let radial = (1.0 - (d / outer_r.max(1.0)).clamp(0.0, 1.0)).powi(2);
+                let cr = (col.0 as f32 + (255.0 - col.0 as f32) * radial * 0.22).round() as u8;
+                let cg = (col.1 as f32 + (255.0 - col.1 as f32) * radial * 0.22).round() as u8;
+                let cb = (col.2 as f32 + (255.0 - col.2 as f32) * radial * 0.22).round() as u8;
+                blend_px(buf, x, y, cr, cg, cb, disc);
+            }
+
+            // Razor-sharp pure white center fixation dot
+            if core_r > 0.4 {
+                let core = (1.0 - smoothstep(core_r - 0.7, core_r + 0.6, d)) * alpha;
+                if core > 0.004 {
+                    blend_px(buf, x, y, 255, 255, 255, core);
                 }
-                let sweep = prog * TAU;
-                if ang <= sweep {
-                    let arc_a = (1.0 - smoothstep(3.6, 5.2, track_d)) * 0.98;
-                    if arc_a > 0.001 {
-                        blend_px(buf, x, y, 52, 211, 153, arc_a);
+            }
+        }
+    }
+}
+
+pub fn render_orbital_calib_frame(buf: &mut [u8], phase: OrbitalVisualPhase) {
+    clear_rows(buf, OVERLAY_MAX_DIM);
+    let cx = OVERLAY_MAX_DIM as f32 * 0.5;
+    let cy = OVERLAY_MAX_DIM as f32 * 0.5;
+
+    match phase {
+        OrbitalVisualPhase::Intro { alpha } => {
+            let a = alpha.clamp(0.0, 1.0);
+            if a <= 0.01 {
+                return;
+            }
+            // Subtle dark soft halo behind centered text so it pops cleanly over any sky
+            let box_w = 340.0f32;
+            let box_h = 56.0f32;
+            let y0 = (cy - box_h * 0.5 - 12.0).max(0.0) as usize;
+            let y1 = (cy + box_h * 0.5 + 12.0).min(OVERLAY_MAX_DIM as f32) as usize;
+            let x0 = (cx - box_w * 0.5 - 12.0).max(0.0) as usize;
+            let x1 = (cx + box_w * 0.5 + 12.0).min(OVERLAY_MAX_DIM as f32) as usize;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let d = sd_rounded_box(
+                        x as f32 + 0.5 - cx,
+                        y as f32 + 0.5 - cy,
+                        box_w * 0.5,
+                        box_h * 0.5,
+                        28.0,
+                    );
+                    let ha = (1.0 - smoothstep(-2.0, 14.0, d)) * 0.42 * a;
+                    if ha > 0.004 {
+                        blend_px(buf, x, y, 8, 12, 18, ha);
                     }
                 }
             }
+            draw_gdi_text_alpha(
+                buf,
+                OVERLAY_MAX_DIM,
+                OVERLAY_MAX_DIM,
+                46,
+                (cy - 22.0) as i32,
+                OVERLAY_MAX_DIM as i32 - 92,
+                44,
+                "注视圆点，直至消失",
+                30,
+                FW_SEMIBOLD as i32,
+                true,
+                (248, 250, 252),
+                a,
+            );
+        }
+        OrbitalVisualPhase::CenterToTop { t } => {
+            let e = ease_in_out_cubic(t);
+            let head_y = cy - ORBIT_R_PX * e;
+            let tail_y = cy - ORBIT_R_PX * (e - 0.55).max(0.0);
+            let head_r = 6.0 + 12.0 * smoothstep(0.65, 1.0, e);
 
-            // 4. DCS iconic thin bright yellow '+' crosshair right at the exact center
-            let h_bar = sd_rounded_box(dx, dy, 22.0, 2.2, 0.8);
-            let v_bar = sd_rounded_box(dx, dy, 2.2, 22.0, 0.8);
-            let plus_d = h_bar.min(v_bar);
-
-            // Subtle dark halo behind '+' for contrast
-            let halo_a = (1.0 - smoothstep(1.2, 5.5, plus_d)) * 0.55;
-            if halo_a > 0.001 {
-                blend_px(buf, x, y, 8, 10, 14, halo_a);
+            // Round-capped vertical luminous stroke from tail_y up to head_y, cleanly masked under head orb
+            let y0 = (head_y - 10.0).max(0.0) as usize;
+            let y1 = (tail_y + 10.0).min(OVERLAY_MAX_DIM as f32) as usize;
+            let x0 = (cx - 12.0) as usize;
+            let x1 = (cx + 13.0) as usize;
+            for y in y0..y1 {
+                let fy = y as f32 + 0.5;
+                let along = ((tail_y - fy) / (tail_y - head_y).max(1.0)).clamp(0.0, 1.0);
+                let fade = smoothstep(0.0, 0.85, along);
+                for x in x0..x1 {
+                    let fx = x as f32 + 0.5;
+                    let d_head = (fx - cx).hypot(fy - head_y);
+                    if d_head <= head_r - 1.2 {
+                        continue;
+                    }
+                    let cut = smoothstep(head_r - 1.2, head_r + 1.0, d_head);
+                    let ds = sd_segment(fx, fy, cx, tail_y, cx, head_y);
+                    let core = (1.0 - smoothstep(2.0, 3.6, ds)) * 0.92 * fade * cut;
+                    let glow = (1.0 - smoothstep(3.0, 8.0, ds)) * 0.20 * fade * cut;
+                    let a = core.max(glow);
+                    if a > 0.004 {
+                        let col = lerp_rgb(TAC_GREEN_DIM, TAC_GREEN_BRIGHT, along);
+                        blend_px(buf, x, y, col.0, col.1, col.2, a);
+                    }
+                }
             }
-            // Bright DCS yellow '+'
-            let plus_a = 1.0 - smoothstep(-0.6, 0.9, plus_d);
-            if plus_a > 0.001 {
-                blend_px(buf, x, y, 255, 226, 46, plus_a);
+            draw_fixation_orb(
+                buf,
+                cx,
+                head_y,
+                head_r,
+                2.5 + 1.8 * smoothstep(0.6, 1.0, e),
+                lerp_rgb(TAC_CENTER_ORB, TAC_GREEN_MAIN, e),
+                0.96,
+            );
+        }
+        OrbitalVisualPhase::ArcTransit { from_hex, t } => {
+            let e = ease_in_out_cubic(t);
+            let sweep_deg = (from_hex as f32 + e) * 60.0;
+            let ang = sweep_deg.to_radians();
+            let ox = cx + ORBIT_R_PX * ang.sin();
+            let oy = cy - ORBIT_R_PX * ang.cos();
+            let head_r = 7.0 + 13.0 * smoothstep(0.60, 1.0, e);
+
+            draw_orbital_trail_masked(buf, sweep_deg, 58.0, 0.26, 1.0, Some((ox, oy, head_r)));
+            draw_fixation_orb(
+                buf,
+                ox,
+                oy,
+                head_r,
+                2.5 + 1.8 * smoothstep(0.55, 1.0, e),
+                TAC_GREEN_MAIN,
+                0.96,
+            );
+        }
+        OrbitalVisualPhase::Point {
+            step_idx,
+            appear,
+            capturing,
+            shrink,
+        } => {
+            let (ox, oy, col) = if step_idx == 0 {
+                (cx, cy, TAC_CENTER_ORB)
+            } else {
+                let hi = (step_idx - 1).min(5);
+                let (vx, vy) = hex_vertex_px(hi);
+                (vx, vy, TAC_GREEN_MAIN)
+            };
+
+            let (outer_r, core_r, orb_alpha) = if capturing {
+                let s = ease_in_out_cubic(shrink);
+                // Smoothly contract from 21px -> 0px and vanish ("直至消失")
+                let r = 21.0 * (1.0 - s);
+                let cr = 4.4 * (1.0 - smoothstep(0.55, 1.0, s));
+                let a = 1.0 - smoothstep(0.80, 1.0, s);
+                (r, cr, a)
+            } else {
+                let a = ease_out_cubic(appear);
+                (14.0 + 7.0 * a, 3.6 + 0.8 * a, 0.82 + 0.18 * a)
+            };
+
+            if step_idx >= 2 {
+                let sweep_deg = ((step_idx - 1) as f32) * 60.0;
+                // Mask the orb footprint strictly out of the trail (even as it shrinks!)
+                let mask = if outer_r > 1.2 {
+                    Some((ox, oy, outer_r))
+                } else {
+                    None
+                };
+                draw_orbital_trail_masked(buf, sweep_deg, 46.0, 0.25, 1.0, mask);
+            }
+
+            draw_fixation_orb(buf, ox, oy, outer_r, core_r, col, orb_alpha);
+        }
+    }
+}
+
+/// Renders the closing rainbow circle (0..0.45s) followed by the centered minimal
+/// white circle + checkmark + "校准完成" (0.35..1.85s).
+pub fn render_orbital_complete_frame(buf: &mut [u8], elapsed_s: f32) {
+    clear_rows(buf, OVERLAY_MAX_DIM);
+    let cx = OVERLAY_MAX_DIM as f32 * 0.5;
+    let cy = OVERLAY_MAX_DIM as f32 * 0.5;
+
+    // 1. Closing rainbow arc: 300 -> 360 deg during 0..0.45s, then gently fades out by 1.20s
+    let close_t = ease_in_out_cubic((elapsed_s / 0.45).clamp(0.0, 1.0));
+    let sweep = 300.0 + 60.0 * close_t;
+    let ring_alpha = 1.0 - smoothstep(0.55, 1.25, elapsed_s);
+    if ring_alpha > 0.005 {
+        draw_orbital_trail_masked(buf, sweep, 55.0 * (1.0 - close_t), 0.30, ring_alpha, None);
+    }
+
+    // 2. Centered minimal white circle + checkmark + "校准完成"
+    let check_in = ease_out_cubic(((elapsed_s - 0.30) / 0.30).clamp(0.0, 1.0));
+    let check_out = 1.0 - smoothstep(1.50, 1.85, elapsed_s);
+    let a = check_in * check_out;
+    if a <= 0.01 {
+        return;
+    }
+
+    let r_circle = 30.0 + 4.0 * (1.0 - check_in);
+    let pad = (r_circle + 14.0) as usize;
+    let x0 = (cx as usize).saturating_sub(pad);
+    let x1 = ((cx as usize) + pad).min(OVERLAY_MAX_DIM);
+    let y0 = (cy as usize).saturating_sub(pad);
+    let y1 = ((cy as usize) + pad).min(OVERLAY_MAX_DIM);
+
+    // Checkmark vertices inside circle
+    let p0 = (cx - 12.0, cy + 1.0);
+    let p1 = (cx - 3.0, cy + 10.5);
+    let p2 = (cx + 14.0, cy - 9.5);
+
+    for y in y0..y1 {
+        let fy = y as f32 + 0.5;
+        for x in x0..x1 {
+            let fx = x as f32 + 0.5;
+            let dist = (fx - cx).hypot(fy - cy);
+
+            // Soft dark circular backing for contrast over bright cockpit/sky
+            let bg = (1.0 - smoothstep(r_circle - 1.0, r_circle + 10.0, dist)) * 0.48 * a;
+            if bg > 0.004 {
+                blend_px(buf, x, y, 10, 14, 22, bg);
+            }
+            // Crisp tactical emerald circle outline
+            let rd = (dist - r_circle).abs();
+            let ring = (1.0 - smoothstep(1.5, 2.8, rd)) * 0.96 * a;
+            if ring > 0.004 {
+                blend_px(buf, x, y, TAC_GREEN_MAIN.0, TAC_GREEN_MAIN.1, TAC_GREEN_MAIN.2, ring);
+            }
+            // Crisp anti-aliased checkmark
+            let d1 = sd_segment(fx, fy, p0.0, p0.1, p1.0, p1.1);
+            let d2 = sd_segment(fx, fy, p1.0, p1.1, p2.0, p2.1);
+            let dc = d1.min(d2);
+            let chk = (1.0 - smoothstep(1.6, 2.8, dc)) * 0.98 * a;
+            if chk > 0.004 {
+                blend_px(buf, x, y, TAC_GREEN_BRIGHT.0, TAC_GREEN_BRIGHT.1, TAC_GREEN_BRIGHT.2, chk);
             }
         }
     }
 
-    // 5. Crisp HUD readout below the target ring (plenty of room below 192+86=278)
-    let line1 = format!("CALIB {}/5  {}", step_idx + 1, tag);
-    let line2 = if capturing { "HOLD STEADY" } else { "LOOK AT +" };
-    draw_text_centered(buf, dim, 306, &line1, 3, (226, 232, 240));
-    draw_text_centered(
+    draw_gdi_text_alpha(
         buf,
-        dim,
-        338,
-        line2,
-        2,
-        if capturing { (52, 211, 153) } else { (56, 189, 248) },
+        OVERLAY_MAX_DIM,
+        OVERLAY_MAX_DIM,
+        120,
+        (cy + 44.0) as i32,
+        OVERLAY_MAX_DIM as i32 - 240,
+        38,
+        "校准完成",
+        24,
+        FW_SEMIBOLD as i32,
+        true,
+        (248, 250, 252),
+        a,
     );
-}
-
-/// Fixed top-right HUD banner position during Menu 5-point calibration.
-/// All 5 calibration points lie on the horizontal/vertical cross (center, left, right,
-/// up, down), so the top-right quadrant stays completely unobstructed and stationary
-/// across all 5 steps without distracting peripheral movement.
-pub fn menu_calib_banner_pos() -> (f32, f32, f32) {
-    (0.38, 0.34, -CALIB_FIXED_DEPTH_M)
 }
 
 /// Renders crisp anti-aliased Unicode/Chinese text into `buf` using Win32 GDI (Microsoft YaHei UI).
@@ -550,6 +894,24 @@ fn draw_gdi_text(
     weight: i32,
     centered: bool,
     rgb: (u8, u8, u8),
+) {
+    draw_gdi_text_alpha(buf, canvas_w, canvas_h, x, y, w, h, text, font_px, weight, centered, rgb, 1.0);
+}
+
+fn draw_gdi_text_alpha(
+    buf: &mut [u8],
+    canvas_w: usize,
+    canvas_h: usize,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    text: &str,
+    font_px: i32,
+    weight: i32,
+    centered: bool,
+    rgb: (u8, u8, u8),
+    alpha: f32,
 ) {
     let rw = w.max(1) as usize;
     let rh = h.max(1) as usize;
@@ -637,7 +999,7 @@ fn draw_gdi_text(
                     continue;
                 }
                 let si = (ly * rw + lx) * 4;
-                let cov = src[si + 1] as f32 / 255.0; // Green channel = clean grayscale coverage
+                let cov = (src[si + 1] as f32 / 255.0) * alpha.clamp(0.0, 1.0);
                 if cov > 0.01 {
                     blend_px(buf, dx as usize, dy as usize, rgb.0, rgb.1, rgb.2, cov);
                 }
@@ -725,7 +1087,7 @@ pub fn render_menu_calib_confirm_modal(buf: &mut [u8], w: usize, h: usize) {
         88,
         w as i32 - 68,
         30,
-        "• 菜单校准会直接移动游戏里的黄色 '+' 光标",
+        "• 菜单校准会直接移动游戏里的白色圆点光标",
         18,
         FW_NORMAL as i32,
         false,
@@ -787,69 +1149,6 @@ pub fn render_menu_calib_confirm_modal(buf: &mut [u8], w: usize, h: usize) {
         true,
         (148, 163, 184),
     );
-}
-
-pub fn render_menu_calib_banner(
-    buf: &mut [u8],
-    w: usize,
-    h: usize,
-    step_idx: usize,
-    tag: &str,
-    capturing: bool,
-    progress: f32,
-) {
-    clear_rows(buf, h);
-    let cx = w as f32 * 0.5;
-    let cy = h as f32 * 0.5;
-    let bx = w as f32 * 0.47;
-    let by = h as f32 * 0.41;
-    let r = 24.0;
-    let prog = progress.clamp(0.0, 1.0);
-
-    let accent = if capturing {
-        (52u8, 211u8, 153u8) // Emerald when holding steady
-    } else {
-        (56u8, 189u8, 248u8) // Sky cyan when moving eyes to next '+'
-    };
-
-    // Progress bar bounds inside the bottom of the pill
-    let bar_left = cx - bx + 28.0;
-    let bar_right = cx + bx - 28.0;
-    let bar_fill_x = bar_left + (bar_right - bar_left) * if capturing { prog } else { 0.0 };
-    let bar_top = h as f32 - 26.0;
-    let bar_bot = h as f32 - 18.0;
-
-    for y in 0..h {
-        for x in 0..w {
-            let fx = x as f32 + 0.5;
-            let fy = y as f32 + 0.5;
-            let dx = fx - cx;
-            let dy = fy - cy;
-            let d = sd_rounded_box(dx, dy, bx, by, r);
-
-            let fill_a = (1.0 - smoothstep(-1.0, 1.0, d)) * 0.88;
-            if fill_a > 0.001 {
-                blend_px(buf, x, y, 13, 18, 28, fill_a);
-            }
-
-            let border_a = (1.0 - smoothstep(0.0, 2.2, d.abs())) * 0.80;
-            if border_a > 0.001 {
-                blend_px(buf, x, y, accent.0, accent.1, accent.2, border_a);
-            }
-
-            if fx >= bar_left && fx <= bar_right && fy >= bar_top && fy <= bar_bot {
-                blend_px(buf, x, y, 71, 85, 105, 0.55);
-                if capturing && fx <= bar_fill_x {
-                    blend_px(buf, x, y, accent.0, accent.1, accent.2, 0.96);
-                }
-            }
-        }
-    }
-
-    let line1 = format!("MENU CALIB {}/5  {}", step_idx + 1, tag);
-    let line2 = if capturing { "HOLD STEADY" } else { "LOOK AT DCS +" };
-    draw_text_centered(buf, w, 24, &line1, 3, (241, 245, 249));
-    draw_text_centered(buf, w, 56, line2, 2, accent);
 }
 
 pub fn render_toast(buf: &mut [u8], w: usize, h: usize, text: &str, tone: ToastTone) {
@@ -1016,10 +1315,36 @@ mod tests {
     #[test]
     fn render_calib_and_toast_pixels_valid() {
         let mut buf = vec![0u8; OVERLAY_PIX_BYTES];
-        render_calib_target(&mut buf, 384, 0, "CENTER", true, 0.5);
-        // Exact center of the yellow '+' at (192, 192)
-        let idx = (192 * OVERLAY_MAX_DIM + 192) * 4;
-        assert!(buf[idx] > 220 && buf[idx + 1] > 180 && buf[idx + 3] > 220);
+        render_orbital_calib_frame(
+            &mut buf,
+            OrbitalVisualPhase::Point {
+                step_idx: 0,
+                appear: 1.0,
+                capturing: false,
+                shrink: 0.0,
+            },
+        );
+        // Exact center of the pure white core fixation dot at (256, 256)
+        let idx = (256 * OVERLAY_MAX_DIM + 256) * 4;
+        assert!(buf[idx] > 235 && buf[idx + 1] > 235 && buf[idx + 2] > 235 && buf[idx + 3] > 235);
+
+        // Verify orbital trail is masked cleanly under the hex vertex orb (zero bleed-through)
+        render_orbital_calib_frame(
+            &mut buf,
+            OrbitalVisualPhase::Point {
+                step_idx: 2,
+                appear: 1.0,
+                capturing: false,
+                shrink: 0.0,
+            },
+        );
+        let (ox, oy) = hex_vertex_px(1);
+        let oidx = ((oy as usize) * OVERLAY_MAX_DIM + (ox as usize)) * 4;
+        assert!(buf[oidx] > 235 && buf[oidx + 1] > 235 && buf[oidx + 2] > 235);
+
+        render_orbital_complete_frame(&mut buf, 0.75);
+        let cidx = ((256 + 10) * OVERLAY_MAX_DIM + (256 - 3)) * 4;
+        assert!(buf[cidx + 3] > 200);
 
         render_toast(&mut buf, 512, 112, "GAZE ACTIVE", ToastTone::Success);
         let mid = (56 * OVERLAY_MAX_DIM + 256) * 4;
@@ -1028,9 +1353,5 @@ mod tests {
         render_menu_calib_confirm_modal(&mut buf, 512, 320);
         let m_mid = (160 * OVERLAY_MAX_DIM + 256) * 4;
         assert!(buf[m_mid + 3] > 200);
-
-        // Banner stays stationary in the top-right quadrant, clear of all 5 cross points
-        let bp = menu_calib_banner_pos();
-        assert!(bp.0 > 0.30 && bp.1 > 0.25);
     }
 }

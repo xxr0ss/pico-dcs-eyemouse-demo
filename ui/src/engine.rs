@@ -6,7 +6,7 @@ use crate::input_bind::{
     BindAction, BindingController, DirectInputManager, RecordOutcome, RecordSlot, RecordTarget,
 };
 use crate::menu_plane::MenuPlaneTracker;
-use crate::vr_overlay::{ToastTone, VrOverlayWriter, calib_point_to_view_pos};
+use crate::vr_overlay::{ToastTone, VrOverlayWriter};
 use crate::win32::{
     HotkeyEvent, HotkeyTracker, ModalKeyAction, ModalKeyTracker, beep_async, get_cursor_pos,
     get_dcs_foreground_rect, get_primary_monitor_rect, is_dcs_hook_installed,
@@ -395,13 +395,15 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
                             && snapper.is_menu_active(hook_installed_cached)
                             && !desktop_test;
                         let need_confirm = start_in_menu && !cfg.menu_calib_notice_acknowledged;
+                        let orbital_vr =
+                            !start_in_menu && cfg.vr_overlay_enabled && cfg.vr_overlay_calib_target;
                         if start_in_menu {
                             menu_plane.reset_heading();
                         }
                         if need_confirm {
                             modal_keys.arm();
                         }
-                        let msg = calibrator.start(now_s, start_in_menu, need_confirm);
+                        let msg = calibrator.start(now_s, start_in_menu, need_confirm, orbital_vr);
                         beep_async(660, 100, cfg.audio_feedback);
                         push_log(&mut logs, msg);
                     }
@@ -702,13 +704,15 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
                         && snapper.is_menu_active(hook_installed_cached)
                         && !desktop_test;
                     let need_confirm = start_in_menu && !cfg.menu_calib_notice_acknowledged;
+                    let orbital_vr =
+                        !start_in_menu && cfg.vr_overlay_enabled && cfg.vr_overlay_calib_target;
                     if start_in_menu {
                         menu_plane.reset_heading();
                     }
                     if need_confirm {
                         modal_keys.arm();
                     }
-                    let msg = calibrator.start(now_s, start_in_menu, need_confirm);
+                    let msg = calibrator.start(now_s, start_in_menu, need_confirm, orbital_vr);
                     beep_async(660, 100, cfg.audio_feedback);
                     push_log(&mut logs, format!("[快捷键 {triggered_label}] {msg}"));
                 }
@@ -969,10 +973,10 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
                     last_status = "CALIB_WAIT".to_string();
                     overlay.update_menu_calibration_confirm_modal(cfg.vr_overlay_enabled);
                 } else {
-                    let use_vr_target = !calibrator.menu_mode
+                    let use_vr_orbital = calibrator.orbital_vr_mode
                         && cfg.vr_overlay_enabled
                         && cfg.vr_overlay_calib_target;
-                    if use_vr_target || target_rect.is_some() {
+                    if use_vr_orbital || target_rect.is_some() {
                         last_status = "CALIB".to_string();
                         let calib_outcome = if calibrator.menu_mode {
                             if let Some(hq) = sample.head_quat {
@@ -1012,33 +1016,11 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
                                 if let Some(p) = prompt {
                                     push_log(&mut logs, p);
                                 }
-                                if use_vr_target {
-                                    let (capturing, progress) = calibrator.phase_progress(now_s);
-                                    let pos = calib_point_to_view_pos(
-                                        u,
-                                        v,
-                                        sample.half_tan_x,
-                                        sample.half_tan_y,
-                                    );
-                                    overlay.update_calibration_target(
-                                        true,
-                                        calibrator.step_idx,
-                                        calibrator.current_tag(),
-                                        capturing,
-                                        progress,
-                                        pos,
-                                    );
+                                if use_vr_orbital {
+                                    let phase = calibrator.orbital_visual_phase(now_s);
+                                    overlay.update_orbital_calibration(true, phase);
                                 } else if let Some(rect) = &target_rect {
-                                    if calibrator.menu_mode && cfg.vr_overlay_enabled {
-                                        let (capturing, progress) = calibrator.phase_progress(now_s);
-                                        overlay.update_menu_calibration_banner(
-                                            true,
-                                            calibrator.step_idx,
-                                            calibrator.current_tag(),
-                                            capturing,
-                                            progress,
-                                        );
-                                    }
+                                    overlay.hide_active_calibration();
                                     let px = rect.left
                                         + (u * (rect.width - 1) as f32).round() as i32
                                         + keepalive_px;
@@ -1072,15 +1054,19 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
                                 last_final_uv = (0.5, 0.5);
                                 last_snap = SnapResult::default();
                                 beep_async(1480, 140, cfg.audio_feedback);
-                                overlay.show_toast(
-                                    if calibrator.menu_mode {
-                                        "MENU CALIB SAVED"
-                                    } else {
-                                        "CALIB SAVED"
-                                    },
-                                    ToastTone::Success,
-                                    1800,
-                                );
+                                if use_vr_orbital {
+                                    overlay.start_calib_complete_anim();
+                                } else {
+                                    overlay.show_toast(
+                                        if calibrator.menu_mode {
+                                            "MENU CALIB SAVED"
+                                        } else {
+                                            "CALIB SAVED"
+                                        },
+                                        ToastTone::Success,
+                                        1800,
+                                    );
+                                }
                                 overlay.tick_idle(cfg.vr_overlay_enabled);
                                 push_log(
                                     &mut logs,
@@ -1096,7 +1082,7 @@ fn run_loop(shared: SharedState, initial_catalog: CockpitCatalog) {
                                         )
                                     } else {
                                         format!(
-                                            "座舱五点校准完成！zero=({:+.4},{:+.4}) L={:.2} R={:.2} U={:.2} D={:.2}",
+                                            "座舱七点轨道校准完成！zero=({:+.4},{:+.4}) L={:.2} R={:.2} U={:.2} D={:.2}",
                                             cfg.zero_x,
                                             cfg.zero_y,
                                             cfg.scale_left,
